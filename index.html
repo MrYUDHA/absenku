@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+ <!DOCTYPE html>
 <html lang="id" class="scroll-smooth">
 <head>
     <meta charset="UTF-8">
@@ -2284,7 +2284,6 @@
             const isAdmin = !isSuperOwner && currentUser.role === 'admin';
             document.getElementById('sidebar-user-role').textContent = `${currentUser.nip} • ${isSuperOwner ? 'Pemilik Aplikasi' : (isAdmin ? 'Admin HRD' : currentUser.division)}`;
 
-            const wsCard = document.getElementById('sidebar-workspace-card');
             const codeRow = document.getElementById('sidebar-company-code-row');
             if (isSuperOwner) {
                 document.getElementById('sidebar-company-name').textContent = 'Akun Tunggal Pemilik Aplikasi';
@@ -2645,7 +2644,10 @@
         }
 
         function normalizeCompanyCode(code) {
-            return String(code || '').trim().toUpperCase().replace(/\s+/g, '');
+            return String(code || '')
+                .trim()
+                .toUpperCase()
+                .replace(/\s+/g, '');
         }
 
         async function generateUniqueCompanyCodeCloudSafe(existingLocalCompanies = []) {
@@ -2657,7 +2659,9 @@
 
             if (supabaseClient && navigator.onLine) {
                 try {
-                    const { data, error } = await supabaseClient.from('companies').select('code');
+                    const { data, error } = await supabaseClient
+                        .from('companies')
+                        .select('code');
                     if (!error && Array.isArray(data)) {
                         data.forEach(row => {
                             if (row?.code) knownCodes.add(normalizeCompanyCode(row.code));
@@ -2673,7 +2677,7 @@
             do {
                 candidate = 'CMP-' + Math.floor(1000 + Math.random() * 9000);
                 guard += 1;
-            } while (knownCodes.has(candidate) && guard < 100);
+            } while (knownCodes.has(candidate) && guard < 150);
 
             return candidate;
         }
@@ -2688,24 +2692,58 @@
 
             if (supabaseClient && navigator.onLine) {
                 try {
+                    // 1. Cari langsung di cloud berdasarkan kode yang dinormalisasi
                     const { data, error } = await supabaseClient
                         .from('companies')
                         .select('*')
                         .ilike('code', normalizedCode)
-                        .limit(1);
+                        .limit(5);
 
                     if (error) {
                         cloudError = error;
-                        logSupabaseError('resolveCompanyByCodeCloudFirst', error);
+                        logSupabaseError('resolveCompanyByCodeCloudFirst (ilike)', error);
                     } else if (Array.isArray(data) && data.length > 0) {
+                        const exactMatch = data.find(
+                            row => normalizeCompanyCode(row.code) === normalizedCode
+                        ) || data[0];
+
                         const cloudComp = {
-                            ...data[0],
-                            code: normalizeCompanyCode(data[0].code)
+                            ...exactMatch,
+                            code: normalizeCompanyCode(exactMatch.code)
                         };
+
                         const companies = getStore(STORAGE_KEYS.COMPANIES);
                         const merged = mergeById(companies, [cloudComp]);
                         localStorage.setItem(STORAGE_KEYS.COMPANIES, JSON.stringify(merged));
+                        broadcastLocalSync();
+
                         return { company: cloudComp, cloudError: null };
+                    }
+
+                    // 2. Fallback: ambil semua baris companies bila format kode di DB memiliki variasi karakter
+                    const { data: allRows, error: allErr } = await supabaseClient
+                        .from('companies')
+                        .select('*');
+
+                    if (allErr) {
+                        if (!cloudError) cloudError = allErr;
+                        logSupabaseError('resolveCompanyByCodeCloudFirst (all)', allErr);
+                    } else if (Array.isArray(allRows) && allRows.length > 0) {
+                        const matchedRow = allRows.find(
+                            row => normalizeCompanyCode(row.code) === normalizedCode
+                        );
+                        if (matchedRow) {
+                            const cloudComp = {
+                                ...matchedRow,
+                                code: normalizeCompanyCode(matchedRow.code)
+                            };
+                            const companies = getStore(STORAGE_KEYS.COMPANIES);
+                            const merged = mergeById(companies, [cloudComp]);
+                            localStorage.setItem(STORAGE_KEYS.COMPANIES, JSON.stringify(merged));
+                            broadcastLocalSync();
+
+                            return { company: cloudComp, cloudError: null };
+                        }
                     }
                 } catch (err) {
                     cloudError = err;
@@ -2713,9 +2751,23 @@
                 }
             }
 
+            // 3. Fallback ke cache lokal perusahaan
             const localCompanies = getStore(STORAGE_KEYS.COMPANIES);
-            const localMatch = localCompanies.find(c => normalizeCompanyCode(c.code) === normalizedCode) || null;
-            return { company: localMatch, cloudError };
+            const localMatch = localCompanies.find(
+                c => normalizeCompanyCode(c.code) === normalizedCode
+            ) || null;
+
+            if (localMatch) {
+                return {
+                    company: {
+                        ...localMatch,
+                        code: normalizeCompanyCode(localMatch.code)
+                    },
+                    cloudError: null
+                };
+            }
+
+            return { company: null, cloudError };
         }
 
         document.getElementById('register-comp-form').addEventListener('submit', async (e) => {
@@ -2795,7 +2847,7 @@
             setStore(STORAGE_KEYS.COMPANIES, companies);
             setStore(STORAGE_KEYS.USERS, users);
 
-            if (supabaseClient) {
+            if (supabaseClient && navigator.onLine) {
                 const { error: cErr } = await supabaseClient.from('companies').upsert([newComp], { onConflict: 'id' });
                 const { error: uErr } = await supabaseClient.from('users').upsert([newAdmin], { onConflict: 'id' });
                 if (cErr) {
@@ -2841,47 +2893,52 @@
                 return showToast('Email pemilik aplikasi tidak dapat didaftarkan sebagai karyawan perusahaan.', 'error');
             }
 
-            const { company: targetComp, cloudError } = await resolveCompanyByCodeCloudFirst(code);
-            if (cloudError && !targetComp) {
-                return showToast(
-                    `Gagal memeriksa kode ke cloud (${cloudError.message || 'izin akses / RLS ditolak'}). Periksa kebijakan SELECT tabel companies di Supabase.`,
-                    'error'
-                );
-            }
-            if (!targetComp) {
-                return showToast('Kode Perusahaan tidak ditemukan di sistem/cloud! Pastikan kode yang dikirim HRD benar.', 'error');
-            }
-
-            const users = getStore(STORAGE_KEYS.USERS);
-            if (users.some(u => (u.email || '').toLowerCase() === email)) {
-                return showToast('Email ini sudah terdaftar sebagai karyawan aktif.', 'error');
-            }
-
-            const authSalt = generateUserSalt();
-            const passHash = await hashPasswordWithSalt(password, authSalt);
-
-            pendingEmpDraft = {
-                id: generateId('PND'),
-                company_id: targetComp.id,
-                company_code: normalizeCompanyCode(targetComp.code),
-                name,
-                email,
-                phone,
-                auth_salt: authSalt,
-                password_hash: passHash,
-                division,
-                created_at: new Date().toISOString()
-            };
-            setStore(STORAGE_KEYS.PENDING_EMP_DRAFT, pendingEmpDraft);
-
-            if (!supabaseClient || !navigator.onLine) {
-                return showToast('Koneksi internet & database diperlukan untuk mengirim link konfirmasi email.', 'error');
-            }
-
             const sendBtn = document.getElementById('btn-send-emp-confirm-link');
             if (sendBtn) sendBtn.disabled = true;
 
             try {
+                const { company: targetComp, cloudError } = await resolveCompanyByCodeCloudFirst(code);
+
+                if (cloudError && !targetComp) {
+                    return showToast(
+                        `Gagal membaca data perusahaan dari cloud (${cloudError.message || 'akses ditolak'}). Pastikan policy SELECT pada tabel companies di Supabase aktif.`,
+                        'error'
+                    );
+                }
+
+                if (!targetComp) {
+                    return showToast(
+                        `Kode perusahaan "${code}" tidak ditemukan di sistem/cloud. Periksa kembali penulisan kode dari HRD atau pastikan perusahaan sudah terdaftar.`,
+                        'error'
+                    );
+                }
+
+                const users = getStore(STORAGE_KEYS.USERS);
+                if (users.some(u => (u.email || '').toLowerCase() === email)) {
+                    return showToast('Email ini sudah terdaftar sebagai karyawan aktif.', 'error');
+                }
+
+                const authSalt = generateUserSalt();
+                const passHash = await hashPasswordWithSalt(password, authSalt);
+
+                pendingEmpDraft = {
+                    id: generateId('PND'),
+                    company_id: targetComp.id,
+                    company_code: normalizeCompanyCode(targetComp.code),
+                    name,
+                    email,
+                    phone,
+                    auth_salt: authSalt,
+                    password_hash: passHash,
+                    division,
+                    created_at: new Date().toISOString()
+                };
+                setStore(STORAGE_KEYS.PENDING_EMP_DRAFT, pendingEmpDraft);
+
+                if (!supabaseClient || !navigator.onLine) {
+                    return showToast('Koneksi internet & database diperlukan untuk mengirim link konfirmasi email.', 'error');
+                }
+
                 const cleanRedirectUrl = `${window.location.origin}${window.location.pathname}`;
                 const { error } = await supabaseClient.auth.signInWithOtp({
                     email: email,
@@ -2913,7 +2970,12 @@
                 updateConfirmLinkStatusUI(false, email);
                 document.getElementById('confirm-link-sent-info').textContent =
                     `Kode perusahaan ${targetComp.code} (${targetComp.name}) terverifikasi. Tautan konfirmasi pendaftaran telah dikirim ke email ${email}. Buka Kotak Masuk atau folder Spam Anda, klik tautan konfirmasinya, lalu kembali ke halaman ini dan klik "Konfirmasi & Kirim Pengajuan".`;
-                showToast(isResend ? `Link konfirmasi baru dikirim ke ${email}.` : `Kode ${targetComp.code} ditemukan! Link konfirmasi dikirim ke ${email}.`, 'success');
+                showToast(
+                    isResend
+                        ? `Link konfirmasi baru dikirim ke ${email}.`
+                        : `Kode ${targetComp.code} (${targetComp.name}) ditemukan! Link konfirmasi dikirim ke ${email}.`,
+                    'success'
+                );
             } finally {
                 if (sendBtn) sendBtn.disabled = false;
             }
@@ -4212,37 +4274,24 @@
             const photoFrame = document.getElementById('card-photo-frame');
             const logoBox = document.getElementById('card-company-logo-box');
             const photoLayout = getValidPhotoLayout(currentCompany?.card_photo_layout);
-            const innerShapeClass = photoLayout === 'oval'
-                ? 'rounded-full'
-                : photoLayout === 'banner'
-                    ? 'rounded-[14px]'
-                    : photoLayout === 'square'
-                        ? 'rounded-[10px]'
-                        : 'rounded-lg';
-            const primary = isValidHexColor(currentCompany?.card_primary_color) ? currentCompany.card_primary_color : '#0b2545';
-            const secondary = isValidHexColor(currentCompany?.card_secondary_color) ? currentCompany.card_secondary_color : '#0284c7';
+            const innerShapeClass = photoLayout === 'oval' ? 'rounded-full' : 'rounded-lg';
 
             if (logoBox) {
-                const compLogoUrl = isSafePhotoUrl(currentCompany.logo_url)
-                    ? currentCompany.logo_url
-                    : EXTERNAL_BRAND_LOGO_REF.appLogoUrl;
-                if (isSafePhotoUrl(compLogoUrl)) {
-                    logoBox.innerHTML = `<img src="${compLogoUrl}" alt="${escapeHtml(currentCompany.name)}" class="w-full h-full object-contain p-0.5 bg-white/90 rounded-lg">`;
+                if (isSafePhotoUrl(currentCompany.logo_url)) {
+                    logoBox.innerHTML = `<img src="${currentCompany.logo_url}" alt="Logo ${escapeHtml(currentCompany.name)}" class="w-full h-full object-contain p-1">`;
                 } else {
-                    const mono = (currentCompany.name || 'A').charAt(0).toUpperCase();
-                    logoBox.innerHTML = `<span id="card-brand-monogram" class="text-2xl font-black italic tracking-tighter text-sky-200">${escapeHtml(mono)}</span>`;
+                    logoBox.innerHTML = `<span id="card-brand-monogram" class="text-2xl font-black italic tracking-tighter text-sky-200">${escapeHtml((currentCompany.name || 'A').charAt(0).toUpperCase())}</span>`;
                 }
             }
 
             if (photoFrame) {
-                photoFrame.style.backgroundColor = secondary;
                 if (isSafePhotoUrl(currentUser.photo_url)) {
-                    photoFrame.innerHTML = `<img src="${currentUser.photo_url}" alt="${escapeHtml(currentUser.name)}" class="w-full h-full object-cover ${innerShapeClass}">`;
+                    photoFrame.innerHTML = `<img src="${currentUser.photo_url}" alt="${escapeHtml(currentUser.name)}" class="w-full h-full ${innerShapeClass} object-cover bg-white">`;
                 } else {
                     photoFrame.innerHTML = `
-                        <div style="background: linear-gradient(180deg, ${secondary}, ${primary});" class="w-full h-full ${innerShapeClass} flex flex-col items-center justify-center text-white">
+                        <div class="w-full h-full ${innerShapeClass} bg-gradient-to-b from-sky-400 to-blue-700 flex flex-col items-center justify-center text-white">
                             <span id="card-avatar-initials" class="text-3xl font-black tracking-tight">${escapeHtml(initials)}</span>
-                            <span class="text-[9px] font-bold uppercase tracking-widest text-white/85 mt-1">VERIFIED STAFF</span>
+                            <span class="text-[9px] font-bold uppercase tracking-widest text-blue-100 mt-1">VERIFIED STAFF</span>
                         </div>
                     `;
                 }
@@ -4250,40 +4299,49 @@
 
             document.getElementById('card-company-name').textContent = currentCompany.name;
             document.getElementById('card-emp-name').textContent = currentUser.name;
-            document.getElementById('card-emp-role-title').textContent = currentUser.division || 'Staff';
+            document.getElementById('card-emp-role-title').textContent = currentUser.division || (currentUser.role === 'admin' ? 'Administrator HRD' : 'Staf');
             document.getElementById('card-emp-nip').textContent = currentUser.nip;
-            document.getElementById('card-emp-dept').textContent = currentUser.division || 'Umum';
+            document.getElementById('card-emp-dept').textContent = currentUser.division;
             document.getElementById('card-emp-email').textContent = currentUser.email;
-            document.getElementById('card-hrd-signature').textContent = `${firstNameOnly} Sign`;
+            document.getElementById('card-hrd-signature').textContent = firstNameOnly;
 
-            const qrCanvas = document.getElementById('id-qr-canvas');
-            const payload = `ABSENKITA|${currentCompany.code}|${currentUser.nip}|${currentUser.email}`;
-            renderStandardQRCode(qrCanvas, payload, primary);
+            const canvas = document.getElementById('id-qr-canvas');
+            const qrPayload = JSON.stringify({
+                app: 'ABSEN KITA',
+                company: currentCompany.code,
+                nip: currentUser.nip,
+                name: currentUser.name,
+                dept: currentUser.division
+            });
+            const primaryColor = isValidHexColor(currentCompany?.card_primary_color) ? currentCompany.card_primary_color : '#0b2545';
+            renderStandardQRCode(canvas, qrPayload, primaryColor);
         }
 
         function printEmployeeIDCard() {
-            const cardEl = document.getElementById('id-card-visual');
-            const qrCanvas = document.getElementById('id-qr-canvas');
+            const cardVisual = document.getElementById('id-card-visual');
+            const sourceCanvas = document.getElementById('id-qr-canvas');
             const printArea = document.getElementById('print-area');
-            if (!cardEl || !printArea) return;
 
-            const clone = cardEl.cloneNode(true);
-            clone.style.maxWidth = '340px';
-            clone.style.margin = '0 auto';
-
-            const clonedQr = clone.querySelector('#id-qr-canvas');
-            if (clonedQr && qrCanvas) {
-                const dataUrl = qrCanvas.toDataURL('image/png');
-                const imgEl = document.createElement('img');
-                imgEl.src = dataUrl;
-                imgEl.alt = 'QR ID Card';
-                imgEl.width = qrCanvas.width || 76;
-                imgEl.height = qrCanvas.height || 76;
-                imgEl.className = clonedQr.className;
-                clonedQr.replaceWith(imgEl);
+            const qrDataUrl = sourceCanvas.toDataURL('image/png');
+            const clonedCard = cardVisual.cloneNode(true);
+            const clonedCanvas = clonedCard.querySelector('#id-qr-canvas');
+            if (clonedCanvas) {
+                const img = document.createElement('img');
+                img.src = qrDataUrl;
+                img.style.width = '76px';
+                img.style.height = '76px';
+                img.style.padding = '4px';
+                img.style.background = '#ffffff';
+                img.style.border = '1px solid #e2e8f0';
+                img.style.borderRadius = '8px';
+                clonedCanvas.replaceWith(img);
             }
 
-            printArea.innerHTML = `<div style="display:flex;justify-content:center;align-items:center;padding:16px;">${clone.outerHTML}</div>`;
+            printArea.innerHTML = `
+                <div style="min-height: 95vh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #ffffff; padding: 20px;">
+                    ${clonedCard.outerHTML}
+                </div>
+            `;
             printArea.classList.remove('hidden');
             window.print();
             printArea.classList.add('hidden');
@@ -4294,33 +4352,33 @@
         // ==========================================
         async function handleProfilePhotoUpload(event) {
             const file = event.target.files?.[0];
-            if (!file || !currentUser) return;
+            if (!file) return;
             if (!file.type.startsWith('image/')) {
                 event.target.value = '';
-                return showToast('Pilih berkas gambar (JPG, PNG, WEBP).', 'error');
+                return showToast('Pilih file gambar yang valid (JPG, PNG, WEBP).', 'error');
             }
 
             try {
-                const path = `profiles/${currentCompany?.id || 'owner'}/${currentUser.id}_${Date.now()}.jpg`;
-                const photoUrl = await uploadImageAssetToStorage(file, path, 320, 0.78, false);
-                currentUser.photo_url = photoUrl;
-
+                const compFolder = currentCompany?.id || 'owner-standalone';
+                const path = `profiles/${compFolder}/${currentUser.id}_${Date.now()}.jpg`;
+                const savedUrl = await uploadImageAssetToStorage(file, path, 320, 0.8, false);
                 const users = getStore(STORAGE_KEYS.USERS);
-                const idx = users.findIndex(u => u.id === currentUser.id);
-                if (idx !== -1) {
-                    users[idx].photo_url = photoUrl;
+                const target = users.find(u => u.id === currentUser.id);
+                if (target) {
+                    target.photo_url = savedUrl;
                     setStore(STORAGE_KEYS.USERS, users);
+                    currentUser.photo_url = savedUrl;
                 }
 
-                if (supabaseClient && navigator.onLine) {
-                    const { error } = await supabaseClient.from('users').update({ photo_url: photoUrl }).eq('id', currentUser.id);
-                    if (error) logSupabaseError('handleProfilePhotoUpload', error);
+                if (supabaseClient) {
+                    const { error: uErr } = await supabaseClient.from('users').update({ photo_url: savedUrl }).eq('id', currentUser.id);
+                    if (uErr) logSupabaseError('upload profile photo', uErr);
                 }
 
                 renderAvatarContent(document.getElementById('sidebar-user-avatar'), currentUser.name, currentUser.photo_url);
                 renderProfileSection();
                 renderIDCard();
-                showToast('Foto profil berhasil diperbarui dan tersimpan!', 'success');
+                showToast('Foto profil berhasil diperbarui & disinkronkan dengan ID Card!', 'success');
             } catch (err) {
                 showToast(err.message || 'Gagal mengunggah foto profil.', 'error');
             } finally {
@@ -4329,21 +4387,20 @@
         }
 
         async function removeProfilePhoto() {
-            if (!currentUser) return;
-            currentUser.photo_url = null;
-
+            if (!currentUser?.photo_url) {
+                return showToast('Belum ada foto profil yang terpasang.', 'info');
+            }
             const users = getStore(STORAGE_KEYS.USERS);
-            const idx = users.findIndex(u => u.id === currentUser.id);
-            if (idx !== -1) {
-                users[idx].photo_url = null;
+            const target = users.find(u => u.id === currentUser.id);
+            if (target) {
+                target.photo_url = null;
                 setStore(STORAGE_KEYS.USERS, users);
+                currentUser.photo_url = null;
             }
-
-            if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('users').update({ photo_url: null }).eq('id', currentUser.id);
-                if (error) logSupabaseError('removeProfilePhoto', error);
+            if (supabaseClient) {
+                const { error: rErr } = await supabaseClient.from('users').update({ photo_url: null }).eq('id', currentUser.id);
+                if (rErr) logSupabaseError('remove profile photo', rErr);
             }
-
             renderAvatarContent(document.getElementById('sidebar-user-avatar'), currentUser.name, null);
             renderProfileSection();
             renderIDCard();
@@ -4352,84 +4409,82 @@
 
         function renderProfileSection() {
             if (!currentUser || !currentCompany) return;
-            const isOwner = isSuperOwnerUser(currentUser);
-            const activeCompId = currentCompany.id || null;
 
+            const isOwner = isSuperOwnerUser(currentUser);
+            const isAdmin = !isOwner && currentUser.role === 'admin';
             renderAvatarContent(document.getElementById('profile-my-avatar'), currentUser.name, currentUser.photo_url);
             document.getElementById('profile-my-name').textContent = currentUser.name;
-            document.getElementById('profile-my-role-badge').textContent = isOwner ? 'Pemilik Aplikasi' : (currentUser.role === 'admin' ? 'Admin HRD' : 'Karyawan');
-            document.getElementById('profile-my-meta').textContent = `${isOwner ? 'Akun Tunggal Pemilik Aplikasi' : currentCompany.name} • Kode: ${currentCompany.code}`;
+            document.getElementById('profile-my-role-badge').textContent = isOwner ? 'Pemilik Aplikasi' : (isAdmin ? 'Admin HRD' : 'Karyawan');
+            document.getElementById('profile-my-meta').textContent = `${currentCompany.name} • Bergabung sejak ${new Date(currentUser.created_at || Date.now()).toLocaleDateString('id-ID')}`;
             document.getElementById('profile-my-nip').textContent = currentUser.nip;
             document.getElementById('profile-my-email').textContent = currentUser.email;
             document.getElementById('profile-my-phone').textContent = currentUser.phone || '-';
-            document.getElementById('profile-my-division').textContent = currentUser.division || '-';
-
-            const statusEl = document.getElementById('profile-my-status');
-            if (currentUser.status === 'frozen') {
-                statusEl.textContent = 'DIBEKUKAN (25 HARI MANGKIR)';
-                statusEl.className = 'font-extrabold text-red-600 mt-0.5 block';
-            } else {
-                statusEl.textContent = 'AKTIF';
-                statusEl.className = 'font-extrabold text-emerald-700 mt-0.5 block';
-            }
+            document.getElementById('profile-my-division').textContent = currentUser.division;
+            document.getElementById('profile-my-status').textContent = currentUser.status === 'frozen' ? 'Dibekukan (Frozen)' : 'Aktif';
+            document.getElementById('profile-my-status').className = currentUser.status === 'frozen' ? 'font-extrabold text-red-600 mt-0.5 block' : 'font-extrabold text-emerald-700 mt-0.5 block';
 
             renderAllEmployeesProfile();
         }
 
         function renderAllEmployeesProfile() {
-            if (!currentUser || !currentCompany) return;
-            const isOwner = isSuperOwnerUser(currentUser);
+            if (!currentCompany) return;
+            const query = (document.getElementById('profile-emp-search')?.value || '').toLowerCase().trim();
+            const allowOwner = isSuperOwnerUser(currentUser);
             const activeCompId = currentCompany.id || null;
-            const query = (document.getElementById('profile-emp-search')?.value || '').trim().toLowerCase();
-            const allUsers = filterCompanyVisibleData(getStore(STORAGE_KEYS.USERS), activeCompId, isOwner);
-            const allLogs = filterCompanyVisibleData(getStore(STORAGE_KEYS.LOGS), activeCompId, isOwner);
+            const users = filterCompanyVisibleData(getStore(STORAGE_KEYS.USERS), activeCompId, allowOwner);
+            const logs = filterCompanyVisibleData(getStore(STORAGE_KEYS.LOGS), activeCompId, allowOwner);
+            const now = new Date();
+            const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+            const filtered = users.filter(u =>
+                !query ||
+                (u.name || '').toLowerCase().includes(query) ||
+                (u.nip || '').toLowerCase().includes(query) ||
+                (u.division || '').toLowerCase().includes(query) ||
+                (u.email || '').toLowerCase().includes(query)
+            );
+
             const grid = document.getElementById('all-employees-profile-grid');
-            if (!grid) return;
-
-            const filtered = allUsers.filter(u => {
-                if (!query) return true;
-                return (
-                    (u.name || '').toLowerCase().includes(query) ||
-                    (u.nip || '').toLowerCase().includes(query) ||
-                    (u.division || '').toLowerCase().includes(query) ||
-                    (u.email || '').toLowerCase().includes(query)
-                );
-            });
-
             if (!filtered.length) {
-                grid.innerHTML = '<div class="col-span-full py-8 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-2xl">Belum ada data karyawan yang cocok.</div>';
+                grid.innerHTML = '<div class="col-span-full p-6 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-2xl">Data karyawan tidak ditemukan.</div>';
                 return;
             }
 
             grid.innerHTML = filtered.map(u => {
-                const uLogs = allLogs.filter(l => l.user_id === u.id && (l.clock_in || l.clock_out));
-                const lateSum = uLogs.reduce((acc, l) => acc + (l.late_minutes || 0), 0);
                 const initials = (u.name || 'US').split(' ').map(w => w[0]).slice(0, 2).join('').toUpperCase();
                 const avatarInner = isSafePhotoUrl(u.photo_url)
                     ? `<img src="${u.photo_url}" alt="${escapeHtml(u.name)}" class="w-full h-full object-cover">`
                     : escapeHtml(initials);
+                const monthLogs = logs.filter(l => l.user_id === u.id && l.date.startsWith(ym));
+                const totalLate = monthLogs.reduce((acc, l) => acc + (l.late_minutes || 0), 0);
+                const totalOvertime = monthLogs.reduce((acc, l) => acc + (l.overtime_minutes || 0), 0);
+                const statusBadge = u.status === 'frozen'
+                    ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-700">Dibekukan</span>'
+                    : '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">Aktif</span>';
 
                 return `
-                    <div class="p-4 rounded-2xl border border-slate-200 bg-white flex flex-col justify-between gap-3">
+                    <div class="p-4 rounded-2xl border border-slate-200/90 bg-white space-y-3">
                         <div class="flex items-start justify-between gap-3">
                             <div class="flex items-center gap-3 min-w-0">
-                                <div class="w-11 h-11 rounded-xl bg-slate-900 text-white font-extrabold text-xs flex items-center justify-center shrink-0 overflow-hidden">
-                                    ${avatarInner}
-                                </div>
+                                <div class="w-11 h-11 rounded-2xl bg-slate-900 text-white font-extrabold text-xs flex items-center justify-center shrink-0 overflow-hidden">${avatarInner}</div>
                                 <div class="min-w-0">
                                     <div class="font-extrabold text-xs text-slate-900 truncate">${escapeHtml(u.name)}</div>
-                                    <div class="text-[11px] font-semibold text-slate-500 truncate">${escapeHtml(u.division || '-')} • <span class="font-mono">${escapeHtml(u.nip)}</span></div>
+                                    <div class="text-[11px] font-mono font-bold text-brand-600">${escapeHtml(u.nip)} • ${escapeHtml(u.role === 'admin' ? 'Admin HRD' : 'Karyawan')}</div>
                                 </div>
                             </div>
-                            <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold shrink-0 ${u.status === 'frozen' ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}">
-                                ${u.status === 'frozen' ? 'Beku' : 'Aktif'}
-                            </span>
+                            ${statusBadge}
                         </div>
-                        <div class="grid grid-cols-2 gap-2 text-[11px] bg-slate-50 p-2.5 rounded-xl text-slate-600">
-                            <div class="truncate">Email: <strong class="text-slate-800">${escapeHtml(u.email)}</strong></div>
-                            <div class="truncate">HP: <strong class="text-slate-800">${escapeHtml(u.phone || '-')}</strong></div>
-                            <div>Total Hadir: <strong class="text-emerald-700">${uLogs.length} hari</strong></div>
-                            <div>Akumulasi TL: <strong class="text-amber-700">${lateSum} mnt</strong></div>
+
+                        <div class="grid grid-cols-2 gap-2 text-[11px] bg-slate-50 p-3 rounded-xl">
+                            <div><span class="text-slate-400 block text-[10px]">Divisi</span><strong class="text-slate-800">${escapeHtml(u.division)}</strong></div>
+                            <div><span class="text-slate-400 block text-[10px]">Telepon</span><strong class="text-slate-800">${escapeHtml(u.phone || '-')}</strong></div>
+                            <div class="col-span-2"><span class="text-slate-400 block text-[10px]">Email</span><strong class="text-slate-800 break-all">${escapeHtml(u.email)}</strong></div>
+                        </div>
+
+                        <div class="flex items-center justify-between text-[11px] pt-1 border-t border-slate-100 text-slate-600">
+                            <span>Hadir Bulan Ini: <strong class="text-slate-900">${monthLogs.length} hr</strong></span>
+                            <span>TL: <strong class="text-amber-700">${totalLate}m</strong></span>
+                            <span>TJ: <strong class="text-blue-700">${totalOvertime}m</strong></span>
                         </div>
                     </div>
                 `;
@@ -4437,134 +4492,137 @@
         }
 
         // ==========================================
-        // 11. SENIA AI (PRIVAT) & ROOM CHAT TIM (DATABASE & PENYIMPANAN AWAN)
+        // 11. SENIA AI (PRIVAT PER AKUN) & ROOM CHAT TIM
         // ==========================================
-        function getSeniaStorageKey() {
-            if (!currentUser) return `${STORAGE_KEYS.BOT_CHATS}_guest`;
-            return `${STORAGE_KEYS.BOT_CHATS}_${currentUser.id}`;
+        function getPrivateSeniaKey() {
+            return currentUser ? `${STORAGE_KEYS.BOT_CHATS}_${currentUser.id}` : STORAGE_KEYS.BOT_CHATS;
         }
 
-        function getPrivateSeniaMessages() {
-            if (!currentUser) return [];
-            const key = getSeniaStorageKey();
-            let list = getStore(key, null);
-            if (!Array.isArray(list) || list.length === 0) {
-                list = [{
-                    id: generateId('BOT'),
-                    sender: 'SENIA',
-                    text: `Halo ${currentUser.name}! Saya SENIA, asisten virtual khusus akun Anda. Tanyakan soal "rekap hadir", "aturan terlambat", "izin cuti", atau "id card".`,
-                    time: getCurrentTimeStr()
-                }];
-                localStorage.setItem(key, JSON.stringify(list));
+        function renderChatMessages() {
+            const seniaBox = document.getElementById('senia-messages');
+            const seniaHistory = getStore(getPrivateSeniaKey(), []);
+            if (!seniaHistory.length) {
+                seniaHistory.push({
+                    sender: 'bot',
+                    text: `Halo ${currentUser?.name || 'Rekan'}! Percakapan SENIA AI ini bersifat privat khusus untuk akun Anda. Tanyakan rekap kehadiran bulan ini, jam shift, lokasi kantor, atau aturan pembekuan akun.`
+                });
+                setStore(getPrivateSeniaKey(), seniaHistory);
             }
-            return list;
+
+            seniaBox.innerHTML = seniaHistory.map(m => `
+                <div class="flex ${m.sender === 'user' ? 'justify-end' : 'justify-start'}">
+                    <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl ${m.sender === 'user' ? 'bg-brand-600 text-white rounded-br-xs' : 'bg-slate-100 text-slate-800 rounded-bl-xs'}">
+                        ${escapeHtml(m.text)}
+                    </div>
+                </div>
+            `).join('');
+            seniaBox.scrollTop = seniaBox.scrollHeight;
+
+            renderTeamChatMessages();
         }
 
-        function savePrivateSeniaMessages(list) {
-            if (!currentUser) return;
-            localStorage.setItem(getSeniaStorageKey(), JSON.stringify(list));
+        function renderTeamChatMessages() {
+            const teamBox = document.getElementById('team-chat-messages');
+            if (!teamBox || !currentCompany) return;
+            const allowOwner = isSuperOwnerUser(currentUser);
+            const activeCompId = currentCompany.id || null;
+            const allChats = filterCompanyVisibleData(getStore(STORAGE_KEYS.CHATS), activeCompId, allowOwner);
+            teamBox.innerHTML = allChats.length ? allChats.map(m => {
+                const isMe = m.sender_id === currentUser.id;
+                const photoHtml = isSafePhotoUrl(m.photo_url)
+                    ? `<img src="${m.photo_url}" alt="Foto Chat ${escapeHtml(m.sender_name)}" class="w-full max-w-[230px] max-h-56 object-cover rounded-xl mb-1.5 border ${isMe ? 'border-white/20' : 'border-slate-200'} bg-white">`
+                    : '';
+                const textHtml = m.text ? `<div>${escapeHtml(m.text)}</div>` : '';
+                const statusPillHtml = m.attendance_status
+                    ? `<div class="mt-1 inline-block px-2 py-0.5 rounded-md text-[10px] font-extrabold ${m.is_late ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-900'}">${escapeHtml(m.attendance_status)}</div>`
+                    : '';
+
+                return `
+                    <div class="flex flex-col ${isMe ? 'items-end' : 'items-start'}">
+                        <span class="text-[10px] text-slate-400 mb-0.5 px-1">${escapeHtml(m.sender_name)} • ${escapeHtml(m.time)}</span>
+                        <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl ${isMe ? 'bg-slate-900 text-white rounded-br-xs' : 'bg-slate-100 text-slate-800 rounded-bl-xs'}">
+                            ${photoHtml}
+                            ${textHtml}
+                            ${statusPillHtml}
+                        </div>
+                    </div>
+                `;
+            }).join('') : '<div class="text-center text-slate-400 my-auto">Belum ada pesan di ruang diskusi tim.</div>';
+            teamBox.scrollTop = teamBox.scrollHeight;
         }
 
-        document.getElementById('senia-form').addEventListener('submit', (e) => {
-            e.preventDefault();
-            if (!currentUser) return;
-            const input = document.getElementById('senia-input');
-            const text = input.value.trim();
-            if (!text) return;
-
-            const list = getPrivateSeniaMessages();
-            list.push({ id: generateId('BOT'), sender: currentUser.name, text, time: getCurrentTimeStr() });
-
-            const reply = generateSeniaReply(text.toLowerCase());
-            list.push({ id: generateId('BOT'), sender: 'SENIA', text: reply, time: getCurrentTimeStr() });
-
-            savePrivateSeniaMessages(list);
-            input.value = '';
-            renderSeniaMessages();
-        });
-
-        function generateSeniaReply(q) {
-            const activeCompId = currentCompany?.id || null;
-            const myLogs = getStore(STORAGE_KEYS.LOGS).filter(l => l.user_id === currentUser.id && (!activeCompId || l.company_id === activeCompId));
-            if (q.includes('rekap') || q.includes('hadir') || q.includes('absen')) {
-                const lateTotal = myLogs.reduce((a, b) => a + (b.late_minutes || 0), 0);
-                return `Ringkasan akun ${currentUser.name}: Anda tercatat memiliki ${myLogs.length} log kehadiran dengan total keterlambatan ${lateTotal} menit.`;
-            }
-            if (q.includes('terlambat') || q.includes('shift') || q.includes('telat')) {
-                return `Jam Shift 1 di ${currentCompany?.name || 'workspace'} adalah ${currentCompany?.shift1_in || '08:00'} - ${currentCompany?.shift1_out || '17:00'}, dan Shift 2 adalah ${currentCompany?.shift2_in || '14:00'} - ${currentCompany?.shift2_out || '22:00'}. Keterlambatan dihitung otomatis saat absen masuk.`;
-            }
-            if (q.includes('izin') || q.includes('sakit') || q.includes('cuti')) {
-                return `Anda dapat mengajukan Izin, Sakit, atau Cuti Tahunan melalui menu "Izin, Sakit & Cuti". Pengajuan akan diproses oleh Admin/HRD.`;
-            }
-            if (q.includes('id') || q.includes('card') || q.includes('qr')) {
-                return `ID Card digital Anda tersedia di menu "ID Card Digital & QR" lengkap dengan QR verifikasi dan fitur cetak langsung.`;
-            }
-            return `Saya mencatat pertanyaan Anda mengenai "${q}". Untuk bantuan kebijakan personalia lanjutan, silakan hubungi Admin HRD perusahaan Anda.`;
-        }
-
-        function handleTeamChatPhotoSelect(event) {
+        async function handleTeamChatPhotoSelect(event) {
             const file = event.target.files?.[0];
             if (!file) return;
             if (!file.type.startsWith('image/')) {
                 event.target.value = '';
-                return showToast('Pilih berkas gambar yang valid.', 'error');
+                return showToast('Pilih berkas gambar yang valid (JPG, PNG, WEBP).', 'error');
             }
-            const reader = new FileReader();
-            reader.onload = () => {
-                if (isSafePhotoUrl(reader.result)) {
-                    pendingTeamChatPhoto = reader.result;
-                    document.getElementById('team-chat-photo-img').src = reader.result;
-                    document.getElementById('team-chat-photo-preview').classList.remove('hidden');
-                }
-            };
-            reader.readAsDataURL(file);
-            event.target.value = '';
+            try {
+                const compFolder = currentCompany?.id || 'owner-standalone';
+                const path = `team-chat/${compFolder}/${currentUser.id}_${Date.now()}.jpg`;
+                pendingTeamChatPhoto = await uploadImageAssetToStorage(file, path, 640, 0.8, false);
+                document.getElementById('team-chat-photo-img').src = pendingTeamChatPhoto;
+                document.getElementById('team-chat-photo-preview').classList.remove('hidden');
+            } catch (err) {
+                showToast(err.message || 'Gagal memproses foto.', 'error');
+            } finally {
+                event.target.value = '';
+            }
         }
 
         function clearPendingTeamChatPhoto() {
             pendingTeamChatPhoto = null;
-            const img = document.getElementById('team-chat-photo-img');
-            const box = document.getElementById('team-chat-photo-preview');
-            if (img) img.src = '';
-            if (box) box.classList.add('hidden');
+            document.getElementById('team-chat-photo-img').src = '';
+            document.getElementById('team-chat-photo-preview').classList.add('hidden');
         }
+
+        document.getElementById('senia-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const input = document.getElementById('senia-input');
+            const q = input.value.trim();
+            if (!q) return;
+
+            const history = getStore(getPrivateSeniaKey(), []);
+            history.push({ sender: 'user', text: q });
+
+            const lower = q.toLowerCase();
+            let reply = 'Terima kasih atas pertanyaannya. Anda dapat mengecek menu Riwayat untuk mencetak laporan bulanan A4 atau menu Izin/Cuti untuk mengajukan ketidakhadiran.';
+
+            if (lower.includes('rekap') || lower.includes('hadir') || lower.includes('absen')) {
+                const myLogs = getStore(STORAGE_KEYS.LOGS).filter(l => l.user_id === currentUser.id && (l.clock_in || l.clock_out));
+                reply = `Saat ini tercatat ${myLogs.length} hari kehadiran Anda di sistem. Gunakan menu Riwayat & Rekap A4 untuk mengunduh atau mencetak detail lengkapnya.`;
+            } else if (lower.includes('shift') || lower.includes('jam')) {
+                reply = `Jadwal kantor Anda: Shift 1 (${currentCompany.shift1_in} - ${currentCompany.shift1_out}) dan Shift 2 (${currentCompany.shift2_in} - ${currentCompany.shift2_out}).`;
+            } else if (lower.includes('beku') || lower.includes('frozen') || lower.includes('25')) {
+                reply = 'Sistem membekukan akun secara otomatis apabila karyawan mangkir 25 hari kerja berturut-turut di luar cuti, sakit, dan hari libur.';
+            } else if (lower.includes('radius') || lower.includes('gps') || lower.includes('lokasi')) {
+                reply = hasLocationRestriction(currentCompany)
+                    ? `Radius absensi kantor Anda ditetapkan maksimal ${currentCompany.radius} meter dari titik koordinat kantor.`
+                    : 'Perusahaan Anda tidak menetapkan pembatasan titik lokasi/radius (opsional), sehingga absen masuk dapat dilakukan secara leluasa.';
+            }
+
+            history.push({ sender: 'bot', text: reply });
+            setStore(getPrivateSeniaKey(), history);
+            input.value = '';
+            renderChatMessages();
+        });
 
         document.getElementById('team-chat-form').addEventListener('submit', async (e) => {
             e.preventDefault();
-            if (!currentUser || !currentCompany) return;
             const input = document.getElementById('team-chat-input');
             const text = input.value.trim();
-            if (!text && !pendingTeamChatPhoto) return;
-
-            let uploadedPhotoUrl = null;
-            if (pendingTeamChatPhoto && isSafePhotoUrl(pendingTeamChatPhoto)) {
-                try {
-                    const blob = dataUrlToBlob(pendingTeamChatPhoto);
-                    const fileObj = new File([blob], `chat_${Date.now()}.jpg`, { type: blob.type || 'image/jpeg' });
-                    const compFolder = currentCompany.id || 'owner-standalone';
-                    uploadedPhotoUrl = await uploadImageAssetToStorage(
-                        fileObj,
-                        `team-chat/${compFolder}/${currentUser.id}_${Date.now()}.jpg`,
-                        640,
-                        0.8,
-                        false
-                    );
-                } catch (_) {
-                    uploadedPhotoUrl = pendingTeamChatPhoto;
-                }
+            if (!text && !pendingTeamChatPhoto) {
+                return showToast('Tulis pesan atau pilih foto terlebih dahulu.', 'warning');
             }
 
-            const attInfo = getTodayAttendanceStatusInfo();
             const newMsg = {
                 id: generateId('MSG'),
                 company_id: currentCompany.id || null,
                 sender_id: currentUser.id,
                 sender_name: currentUser.name,
-                sender_nip: currentUser.nip,
-                attendance_status: attInfo.statusText,
-                is_late: attInfo.isLate,
-                text: text || `Mengirim foto dokumentasi (${currentUser.name} • ${attInfo.statusText})`,
-                photo_url: uploadedPhotoUrl,
+                text,
+                photo_url: pendingTeamChatPhoto || null,
                 time: getCurrentTimeStr()
             };
 
@@ -4572,240 +4630,64 @@
             chats.push(newMsg);
             setStore(STORAGE_KEYS.CHATS, chats);
 
-            if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('team_chats').upsert([newMsg], { onConflict: 'id' });
-                if (error) logSupabaseError('team-chat insert', error);
+            if (supabaseClient) {
+                const { error: chErr } = await supabaseClient.from('team_chats').upsert([newMsg], { onConflict: 'id' });
+                if (chErr) logSupabaseError('team-chat team_chats', chErr);
             }
 
             input.value = '';
             clearPendingTeamChatPhoto();
-            renderTeamChatMessages();
+            renderChatMessages();
         });
 
-        function renderChatMessages() {
-            renderSeniaMessages();
-            renderTeamChatMessages();
-        }
-
-        function renderSeniaMessages() {
-            const seniaBox = document.getElementById('senia-messages');
-            const botChats = getPrivateSeniaMessages();
-            seniaBox.innerHTML = botChats.map(m => {
-                const isBot = m.sender === 'SENIA';
-                return `
-                    <div class="flex flex-col ${isBot ? 'items-start' : 'items-end'}">
-                        <div class="max-w-[85%] px-3.5 py-2.5 rounded-2xl ${isBot ? 'bg-slate-100 text-slate-800 rounded-tl-xs' : 'bg-brand-600 text-white rounded-tr-xs'}">
-                            <div class="text-[10px] font-extrabold opacity-75 mb-0.5">${escapeHtml(m.sender)} • ${escapeHtml(m.time)}</div>
-                            <div class="leading-relaxed">${escapeHtml(m.text)}</div>
-                        </div>
-                    </div>
-                `;
-            }).join('');
-            seniaBox.scrollTop = seniaBox.scrollHeight;
-        }
-
-        function renderTeamChatMessages() {
-            if (!currentUser || !currentCompany) return;
-            const teamBox = document.getElementById('team-chat-messages');
-            const activeCompId = currentCompany.id || null;
-            const teamChats = getStore(STORAGE_KEYS.CHATS).filter(c =>
-                activeCompId ? c.company_id === activeCompId : c.sender_id === currentUser.id
-            );
-
-            if (!teamChats.length) {
-                teamBox.innerHTML = '<div class="text-center text-slate-400 py-10">Belum ada pesan di room chat tim. Mulai percakapan pertama!</div>';
-                return;
-            }
-
-            teamBox.innerHTML = teamChats.map(m => {
-                const isMe = m.sender_id === currentUser.id;
-                const attLabel = m.attendance_status || 'Status Absen Belum Tercatat';
-                const isLateBadge = Boolean(m.is_late);
-                const photoHtml = isSafePhotoUrl(m.photo_url)
-                    ? `<img src="${m.photo_url}" alt="Foto Chat Tim" class="mt-2 max-h-44 w-auto rounded-xl object-cover border ${isMe ? 'border-white/25' : 'border-slate-200'}">`
-                    : '';
-                return `
-                    <div class="flex flex-col ${isMe ? 'items-end' : 'items-start'}">
-                        <div class="max-w-[85%] px-3.5 py-2.5 rounded-2xl ${isMe ? 'bg-slate-900 text-white rounded-tr-xs' : 'bg-slate-100 text-slate-800 rounded-tl-xs'}">
-                            <div class="flex flex-wrap items-center gap-1.5 text-[10px] font-extrabold opacity-85 mb-1">
-                                <span>${escapeHtml(m.sender_name)}${m.sender_nip ? ` (${escapeHtml(m.sender_nip)})` : ''} • ${escapeHtml(m.time)}</span>
-                                <span class="px-1.5 py-0.5 rounded-md text-[9px] font-extrabold ${isLateBadge ? 'bg-amber-500 text-white' : 'bg-emerald-600 text-white'}">${escapeHtml(attLabel)}</span>
-                            </div>
-                            <div class="leading-relaxed break-words">${escapeHtml(m.text)}</div>
-                            ${photoHtml}
-                        </div>
-                    </div>
-                `;
-            }).join('');
-            teamBox.scrollTop = teamBox.scrollHeight;
-        }
-
         // ==========================================
-        // 12. NOTIFICATIONS
+        // 12. ADMIN: APPROVAL, EMPLOYEES & SETTINGS
         // ==========================================
-        function addNotification(companyId, targetUserId, title, message) {
-            const notifs = getStore(STORAGE_KEYS.NOTIFS);
-            const entry = {
-                id: generateId('NTF'),
-                company_id: companyId,
-                target_user_id: targetUserId,
-                title,
-                message,
-                read: false,
-                created_at: new Date().toLocaleString('id-ID')
-            };
-            notifs.unshift(entry);
-            setStore(STORAGE_KEYS.NOTIFS, notifs);
-            if (supabaseClient && navigator.onLine) {
-                supabaseClient.from('notifications').upsert([entry], { onConflict: 'id' }).then(({ error }) => {
-                    if (error) logSupabaseError('addNotification', error);
-                });
-            }
-            renderNotifications();
-        }
-
-        function renderNotifications() {
-            if (!currentUser || !currentCompany) return;
-            const isOwner = isSuperOwnerUser(currentUser);
-            const activeCompId = currentCompany.id || null;
-            const notifs = getStore(STORAGE_KEYS.NOTIFS).filter(n => {
-                if (activeCompId && n.company_id && n.company_id !== activeCompId) return false;
-                if (n.target_user_id && n.target_user_id !== currentUser.id) return false;
-                if (!n.target_user_id && !isOwner && currentUser.role !== 'admin') return false;
-                return true;
-            });
-
-            const unreadCount = notifs.filter(n => !n.read).length;
-            document.getElementById('mobile-notif-badge').classList.toggle('hidden', unreadCount === 0);
-            document.getElementById('desktop-notif-badge').classList.toggle('hidden', unreadCount === 0);
-
-            const list = document.getElementById('notifications-list');
-            if (!notifs.length) {
-                list.innerHTML = '<div class="p-8 text-center text-xs text-slate-400">Tidak ada notifikasi saat ini.</div>';
-                return;
-            }
-
-            list.innerHTML = notifs.map(n => `
-                <div class="p-4 rounded-2xl border ${n.read ? 'bg-white border-slate-100 opacity-75' : 'bg-brand-50/40 border-brand-200'} flex items-start justify-between gap-3">
-                    <div>
-                        <div class="text-xs font-extrabold text-slate-900">${escapeHtml(n.title)}</div>
-                        <p class="text-xs text-slate-600 mt-0.5">${escapeHtml(n.message)}</p>
-                        <span class="text-[10px] text-slate-400 mt-1 block">${escapeHtml(n.created_at)}</span>
-                    </div>
-                    ${!n.read ? `<span class="w-2 h-2 rounded-full bg-brand-600 shrink-0 mt-1.5"></span>` : ''}
-                </div>
-            `).join('');
-        }
-
-        async function markAllNotificationsRead() {
-            const notifs = getStore(STORAGE_KEYS.NOTIFS);
-            notifs.forEach(n => { n.read = true; });
-            setStore(STORAGE_KEYS.NOTIFS, notifs);
-            if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('notifications').update({ read: true }).neq('id', '00000000-0000-0000-0000-000000000000');
-                if (error) logSupabaseError('markAllNotificationsRead', error);
-            }
-            renderNotifications();
-        }
-
-        // ==========================================
-        // 13. ADMIN: EMPLOYEES, APPROVAL & 25-DAY FREEZE RULE
-        // ==========================================
-        function checkAutoFreeze25Days() {
-            if (!currentUser || !currentCompany || isSuperOwnerUser(currentUser)) return;
-            if (currentUser.role === 'admin' || currentUser.status === 'frozen') return;
-
-            const logs = getStore(STORAGE_KEYS.LOGS).filter(l => l.user_id === currentUser.id && l.company_id === currentCompany.id);
-            const leaves = getStore(STORAGE_KEYS.LEAVES).filter(l => l.user_id === currentUser.id && l.company_id === currentCompany.id && l.status === 'approved');
-
-            const hasValidCoverOnDate = (dateStr) => {
-                if (logs.some(l => l.date === dateStr && (l.clock_in || l.clock_out))) return true;
-                if (leaves.some(lv => dateStr >= lv.start_date && dateStr <= lv.end_date)) return true;
-                return false;
-            };
-
-            let consecutiveAbsentWorkdays = 0;
-            const cursor = new Date();
-            for (let i = 0; i < 60; i++) {
-                const dayOfWeek = cursor.getDay();
-                const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-                if (!isWeekend) {
-                    const yyyy = cursor.getFullYear();
-                    const mm = String(cursor.getMonth() + 1).padStart(2, '0');
-                    const dd = String(cursor.getDate()).padStart(2, '0');
-                    const dStr = `${yyyy}-${mm}-${dd}`;
-                    if (hasValidCoverOnDate(dStr)) {
-                        break;
-                    } else {
-                        consecutiveAbsentWorkdays++;
-                        if (consecutiveAbsentWorkdays >= 25) break;
-                    }
-                }
-                cursor.setDate(cursor.getDate() - 1);
-            }
-
-            if (consecutiveAbsentWorkdays >= 25) {
-                currentUser.status = 'frozen';
-                const users = getStore(STORAGE_KEYS.USERS);
-                const idx = users.findIndex(u => u.id === currentUser.id);
-                if (idx !== -1) {
-                    users[idx].status = 'frozen';
-                    setStore(STORAGE_KEYS.USERS, users);
-                }
-                if (supabaseClient) {
-                    supabaseClient.from('users').update({ status: 'frozen' }).eq('id', currentUser.id).then(({ error }) => {
-                        if (error) logSupabaseError('checkAutoFreeze25Days', error);
-                    });
-                }
-                addNotification(currentCompany.id, currentUser.id, 'Akun Dibekukan Otomatis', 'Akun Anda dibekukan karena tidak hadir tanpa keterangan (mangkir) selama 25 hari kerja berturut-turut.');
-            }
-        }
-
         function renderEmployeesAdmin() {
-            if (!currentUser || !currentCompany || isSuperOwnerUser(currentUser)) return;
-            const activeCompId = currentCompany.id;
-            const pendings = getStore(STORAGE_KEYS.PENDING).filter(p => p.company_id === activeCompId);
+            if (!currentCompany?.id) return;
+            const pendings = filterCompanyVisibleData(getStore(STORAGE_KEYS.PENDING), currentCompany.id, false);
+            const pendingContainer = document.getElementById('pending-registrations-list');
+
             const badge = document.getElementById('nav-pending-badge');
             badge.textContent = pendings.length;
             badge.classList.toggle('hidden', pendings.length === 0);
 
-            const pendContainer = document.getElementById('pending-registrations-list');
             if (!pendings.length) {
-                pendContainer.innerHTML = '<div class="p-4 text-xs text-slate-400 bg-slate-50 rounded-2xl">Tidak ada pendaftaran karyawan baru yang menunggu persetujuan.</div>';
+                pendingContainer.innerHTML = '<div class="p-4 rounded-2xl bg-slate-50 text-xs text-slate-400 text-center">Tidak ada pendaftar baru yang menunggu persetujuan.</div>';
             } else {
-                pendContainer.innerHTML = pendings.map((p, idx) => `
-                    <div class="p-4 rounded-2xl border border-amber-200 bg-amber-50/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                pendingContainer.innerHTML = pendings.map((p, idx) => `
+                    <div class="p-4 rounded-2xl border border-slate-200 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                         <div>
-                            <div class="font-extrabold text-xs text-slate-900">${escapeHtml(p.name)} <span class="text-slate-500 font-semibold">(${escapeHtml(p.division)})</span></div>
-                            <div class="text-[11px] text-slate-600 mt-0.5">${escapeHtml(p.email)} • ${escapeHtml(p.phone)}</div>
+                            <div class="font-extrabold text-xs text-slate-900">${escapeHtml(p.name)} <span class="text-brand-600">(${escapeHtml(p.division)})</span></div>
+                            <div class="text-[11px] text-slate-500">${escapeHtml(p.email)} • ${escapeHtml(p.phone)}</div>
                         </div>
                         <div class="flex items-center gap-2">
-                            <input type="text" id="nip-input-${escapeHtml(p.id)}" value="EMP-${String(idx + 101).padStart(3, '0')}" class="w-28 px-2.5 py-1.5 text-xs font-mono font-bold rounded-xl border border-slate-300 bg-white outline-none" placeholder="NIP">
+                            <input type="text" id="nip-input-${escapeHtml(p.id)}" value="EMP-${String(Date.now()).slice(-3)}${idx + 1}" placeholder="NIP" class="w-28 px-2.5 py-1.5 text-xs font-mono font-bold rounded-xl border border-slate-300 bg-white">
                             <button onclick="approvePendingEmployee('${escapeHtml(p.id)}')" class="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">Terima</button>
-                            <button onclick="rejectPendingEmployee('${escapeHtml(p.id)}')" class="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold">Tolak</button>
+                            <button onclick="rejectPendingEmployee('${escapeHtml(p.id)}')" class="px-3 py-1.5 rounded-xl bg-white border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold">Tolak</button>
                         </div>
                     </div>
                 `).join('');
             }
 
-            const users = filterCompanyVisibleData(getStore(STORAGE_KEYS.USERS), activeCompId, false);
+            const users = filterCompanyVisibleData(getStore(STORAGE_KEYS.USERS), currentCompany.id, false);
             const tbody = document.getElementById('employees-tbody');
             tbody.innerHTML = users.map(u => `
                 <tr class="hover:bg-slate-50">
                     <td class="py-3 px-3 font-mono font-bold text-slate-800">${escapeHtml(u.nip)}</td>
-                    <td class="py-3 px-3"><div class="font-bold text-slate-900">${escapeHtml(u.name)}</div><div class="text-[10px] text-slate-500">${escapeHtml(u.email)} • ${escapeHtml(u.phone || '-')}</div></td>
-                    <td class="py-3 px-3"><div class="font-semibold text-slate-800">${escapeHtml(u.division)}</div><div class="text-[10px] uppercase font-bold text-brand-600">${escapeHtml(u.role)}</div></td>
+                    <td class="py-3 px-3"><div class="font-bold text-slate-900">${escapeHtml(u.name)}</div><div class="text-[10px] text-slate-400">${escapeHtml(u.email)}</div></td>
+                    <td class="py-3 px-3">${escapeHtml(u.division)} <span class="text-[10px] uppercase font-bold text-brand-600">(${escapeHtml(u.role)})</span></td>
                     <td class="py-3 px-3">
-                        <span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${u.status === 'frozen' ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}">
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${u.status === 'frozen' ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}">
                             ${u.status === 'frozen' ? 'Dibekukan' : 'Aktif'}
                         </span>
                     </td>
                     <td class="py-3 px-3 text-right">
-                        ${u.id !== currentUser.id ? `
-                            <button onclick="toggleFreezeEmployee('${escapeHtml(u.id)}')" class="px-3 py-1 rounded-lg text-[11px] font-bold ${u.status === 'frozen' ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100' : 'bg-red-50 text-red-600 hover:bg-red-100'}">
+                        ${u.role !== 'admin' ? `
+                            <button onclick="toggleEmployeeFreeze('${escapeHtml(u.id)}')" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-[11px] font-bold">
                                 ${u.status === 'frozen' ? 'Aktifkan' : 'Bekukan'}
                             </button>
-                        ` : '<span class="text-[10px] text-slate-400">Akun Anda</span>'}
+                        ` : '<span class="text-[10px] text-slate-400">Admin Utama</span>'}
                     </td>
                 </tr>
             `).join('');
@@ -4813,126 +4695,118 @@
 
         async function approvePendingEmployee(pendingId) {
             const pendings = getStore(STORAGE_KEYS.PENDING);
-            const idx = pendings.findIndex(p => p.id === pendingId);
-            if (idx === -1) return;
-            const p = pendings[idx];
-            if ((p.email || '').trim().toLowerCase() === SUPER_OWNER_EMAIL) {
-                return showToast('Email pemilik aplikasi tidak dapat didaftarkan sebagai karyawan perusahaan.', 'error');
-            }
+            const item = pendings.find(p => p.id === pendingId);
+            if (!item) return;
 
-            const nipVal = (document.getElementById(`nip-input-${pendingId}`)?.value || '').trim() || `EMP-${Date.now().toString().slice(-4)}`;
+            const nipInput = document.getElementById(`nip-input-${pendingId}`);
+            const assignedNip = (nipInput?.value || `EMP-${Math.floor(100 + Math.random() * 900)}`).trim().toUpperCase();
 
-            const users = getStore(STORAGE_KEYS.USERS);
-            const newEmp = {
+            const newUser = {
                 id: generateId('USR'),
-                company_id: p.company_id,
-                nip: nipVal,
-                name: p.name,
-                email: p.email,
-                phone: p.phone,
+                company_id: item.company_id,
+                nip: assignedNip,
+                name: item.name,
+                email: item.email,
+                phone: item.phone,
                 photo_url: null,
-                auth_salt: p.auth_salt || generateUserSalt(),
-                password_hash: p.password_hash,
+                auth_salt: item.auth_salt || '',
+                password_hash: item.password_hash,
                 role: 'employee',
                 is_super_owner: false,
-                division: p.division,
+                division: item.division,
                 status: 'active',
                 created_at: new Date().toISOString()
             };
-            users.push(newEmp);
-            pendings.splice(idx, 1);
 
+            const users = getStore(STORAGE_KEYS.USERS);
+            users.push(newUser);
             setStore(STORAGE_KEYS.USERS, users);
-            setStore(STORAGE_KEYS.PENDING, pendings);
+            setStore(STORAGE_KEYS.PENDING, pendings.filter(p => p.id !== pendingId));
 
             if (supabaseClient) {
-                const { error: uErr } = await supabaseClient.from('users').upsert([newEmp], { onConflict: 'id' });
-                const { error: dErr } = await supabaseClient.from('pending_registrations').delete().eq('id', pendingId);
+                const { error: uErr } = await supabaseClient.from('users').upsert([newUser], { onConflict: 'id' });
                 if (uErr) logSupabaseError('approvePendingEmployee users', uErr);
+                const { error: dErr } = await supabaseClient.from('pending_registrations').delete().eq('id', pendingId);
                 if (dErr) logSupabaseError('approvePendingEmployee delete pending', dErr);
             }
 
+            addNotification(item.company_id, newUser.id, 'Akun Anda Telah Aktif', `Selamat bergabung ${newUser.name}! NIP resmi Anda adalah ${assignedNip}.`);
             renderEmployeesAdmin();
             renderProfileSection();
-            showToast(`${p.name} disetujui dengan NIP ${nipVal}!`, 'success');
+            showToast(`${item.name} disetujui dengan NIP ${assignedNip}!`, 'success');
         }
 
         async function rejectPendingEmployee(pendingId) {
             const pendings = getStore(STORAGE_KEYS.PENDING).filter(p => p.id !== pendingId);
             setStore(STORAGE_KEYS.PENDING, pendings);
             if (supabaseClient) {
-                const { error: dErr } = await supabaseClient.from('pending_registrations').delete().eq('id', pendingId);
-                if (dErr) logSupabaseError('rejectPendingEmployee', dErr);
+                const { error: rErr } = await supabaseClient.from('pending_registrations').delete().eq('id', pendingId);
+                if (rErr) logSupabaseError('rejectPendingEmployee', rErr);
             }
             renderEmployeesAdmin();
-            showToast('Pengajuan pendaftaran ditolak.', 'info');
+            showToast('Pendaftaran ditolak.', 'info');
         }
 
-        async function toggleFreezeEmployee(userId) {
+        async function toggleEmployeeFreeze(userId) {
             const users = getStore(STORAGE_KEYS.USERS);
-            const u = users.find(item => item.id === userId);
-            if (!u || isHiddenOwnerRecord(u)) return;
-            u.status = u.status === 'frozen' ? 'active' : 'frozen';
+            const target = users.find(u => u.id === userId);
+            if (!target || isHiddenOwnerRecord(target)) return;
+            target.status = target.status === 'frozen' ? 'active' : 'frozen';
             setStore(STORAGE_KEYS.USERS, users);
             if (supabaseClient) {
-                const { error: fErr } = await supabaseClient.from('users').update({ status: u.status }).eq('id', userId);
-                if (fErr) logSupabaseError('toggleFreezeEmployee', fErr);
+                const { error: fErr } = await supabaseClient.from('users').update({ status: target.status }).eq('id', userId);
+                if (fErr) logSupabaseError('toggleEmployeeFreeze', fErr);
             }
             renderEmployeesAdmin();
             renderProfileSection();
-            showToast(`Status ${u.name} diubah menjadi ${u.status === 'frozen' ? 'DIBEKUKAN' : 'AKTIF'}.`, 'success');
+            showToast(`Status akun ${target.name} diubah menjadi ${target.status === 'frozen' ? 'Dibekukan' : 'Aktif'}.`, 'success');
         }
 
-        // ==========================================
-        // 14. ADMIN: COMPANY SETTINGS & ASSETS
-        // ==========================================
         function loadCompanySettingsForm() {
             if (!currentCompany || !currentCompany.id) return;
-            document.getElementById('set-comp-name').value = currentCompany.name || '';
-            document.getElementById('set-comp-address').value = currentCompany.address || '';
-            document.getElementById('set-comp-lat').value = currentCompany.lat !== null && currentCompany.lat !== undefined ? currentCompany.lat : '';
-            document.getElementById('set-comp-lng').value = currentCompany.lng !== null && currentCompany.lng !== undefined ? currentCompany.lng : '';
-            document.getElementById('set-comp-radius').value = currentCompany.radius !== null && currentCompany.radius !== undefined ? currentCompany.radius : '';
-            document.getElementById('set-s1-in').value = currentCompany.shift1_in || '08:00';
-            document.getElementById('set-s1-out').value = currentCompany.shift1_out || '17:00';
-            document.getElementById('set-s2-in').value = currentCompany.shift2_in || '14:00';
-            document.getElementById('set-s2-out').value = currentCompany.shift2_out || '22:00';
+            document.getElementById('set-comp-name').value = currentCompany.name;
+            document.getElementById('set-comp-address').value = currentCompany.address;
+            document.getElementById('set-comp-lat').value = currentCompany.lat ?? '';
+            document.getElementById('set-comp-lng').value = currentCompany.lng ?? '';
+            document.getElementById('set-comp-radius').value = currentCompany.radius ?? '';
+            document.getElementById('set-s1-in').value = currentCompany.shift1_in;
+            document.getElementById('set-s1-out').value = currentCompany.shift1_out;
+            document.getElementById('set-s2-in').value = currentCompany.shift2_in;
+            document.getElementById('set-s2-out').value = currentCompany.shift2_out;
         }
 
         function clearOfficeLocationFields() {
             document.getElementById('set-comp-lat').value = '';
             document.getElementById('set-comp-lng').value = '';
             document.getElementById('set-comp-radius').value = '';
-            showToast('Kolom koordinat & radius dikosongkan. Klik Simpan Perubahan Pengaturan untuk menerapkan.', 'info');
+            showToast('Kolom lokasi & radius dikosongkan. Klik Simpan untuk menerapkan.', 'info');
         }
 
         function useCurrentLocationForOffice() {
-            if (!navigator.geolocation) return showToast('GPS tidak didukung browser.', 'error');
-            navigator.geolocation.getCurrentPosition(
-                (pos) => {
-                    document.getElementById('set-comp-lat').value = pos.coords.latitude.toFixed(6);
-                    document.getElementById('set-comp-lng').value = pos.coords.longitude.toFixed(6);
-                    if (!document.getElementById('set-comp-radius').value) {
-                        document.getElementById('set-comp-radius').value = '100';
-                    }
-                    showToast('Koordinat GPS Anda berhasil diisikan!', 'success');
-                },
-                () => showToast('Gagal mengambil lokasi GPS.', 'error')
-            );
+            if (!navigator.geolocation) return showToast('GPS tidak tersedia di perangkat ini.', 'error');
+            navigator.geolocation.getCurrentPosition(pos => {
+                document.getElementById('set-comp-lat').value = pos.coords.latitude.toFixed(6);
+                document.getElementById('set-comp-lng').value = pos.coords.longitude.toFixed(6);
+                if (!document.getElementById('set-comp-radius').value) {
+                    document.getElementById('set-comp-radius').value = 150;
+                }
+                showToast('Koordinat GPS Anda berhasil diambil!', 'success');
+            }, () => showToast('Gagal mengambil koordinat GPS.', 'error'));
         }
 
         async function persistCompanyUpdate(patchObj) {
-            if (!currentCompany || !currentCompany.id) return;
-            Object.assign(currentCompany, patchObj);
+            if (!currentCompany?.id) return;
             const companies = getStore(STORAGE_KEYS.COMPANIES);
-            const idx = companies.findIndex(c => c.id === currentCompany.id);
-            if (idx !== -1) {
-                companies[idx] = { ...companies[idx], ...patchObj };
-                setStore(STORAGE_KEYS.COMPANIES, companies);
-            }
-            if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('companies').update(patchObj).eq('id', currentCompany.id);
-                if (error) logSupabaseError('persistCompanyUpdate', error);
+            const target = companies.find(c => c.id === currentCompany.id);
+            if (!target) return;
+
+            Object.assign(target, patchObj);
+            setStore(STORAGE_KEYS.COMPANIES, companies);
+            currentCompany = target;
+
+            if (supabaseClient) {
+                const { error: cErr } = await supabaseClient.from('companies').update(patchObj).eq('id', currentCompany.id);
+                if (cErr) logSupabaseError('persistCompanyUpdate', cErr);
             }
         }
 
@@ -4940,61 +4814,59 @@
             const logoBox = document.getElementById('company-logo-preview');
             const stampBox = document.getElementById('company-stamp-preview');
             if (logoBox) {
-                if (isSafePhotoUrl(currentCompany?.logo_url)) {
-                    logoBox.innerHTML = `<img src="${currentCompany.logo_url}" alt="Foto Profil Perusahaan" class="w-full h-full object-contain p-1">`;
-                } else {
-                    logoBox.innerHTML = '<span>Belum ada foto</span>';
-                }
+                logoBox.innerHTML = isSafePhotoUrl(currentCompany?.logo_url)
+                    ? `<img src="${currentCompany.logo_url}" alt="Foto Profil Perusahaan" class="w-full h-full object-contain p-1">`
+                    : 'Belum ada foto';
             }
             if (stampBox) {
-                if (isSafePhotoUrl(currentCompany?.stamp_url)) {
-                    stampBox.innerHTML = `<img src="${currentCompany.stamp_url}" alt="Stempel Perusahaan" class="w-full h-full object-contain p-1">`;
-                } else {
-                    stampBox.innerHTML = '<span>Belum ada stempel</span>';
-                }
+                stampBox.innerHTML = isSafePhotoUrl(currentCompany?.stamp_url)
+                    ? `<img src="${currentCompany.stamp_url}" alt="Stempel Perusahaan" class="w-full h-full object-contain p-1">`
+                    : 'Belum ada stempel';
             }
         }
 
         async function handleCompanyAssetUpload(event, assetType) {
             const file = event.target.files?.[0];
-            if (!file || !currentCompany?.id) return;
+            if (!file) return;
             if (!file.type.startsWith('image/')) {
                 event.target.value = '';
-                return showToast('Pilih berkas gambar (disarankan PNG transparan).', 'error');
+                return showToast('Pilih berkas gambar PNG transparan atau gambar tanpa latar.', 'error');
             }
             try {
-                const folder = assetType === 'stamp' ? 'stamps' : 'company-logos';
-                const objectPath = `${folder}/${currentCompany.id}_${Date.now()}.png`;
-                const url = await uploadImageAssetToStorage(file, objectPath, 320, 0.9, true);
-                const fieldName = assetType === 'stamp' ? 'stamp_url' : 'logo_url';
-                await persistCompanyUpdate({ [fieldName]: url });
+                const path = `company-assets/${currentCompany.id}/${assetType}_${Date.now()}.png`;
+                const savedUrl = await uploadImageAssetToStorage(file, path, 360, 0.85, true);
+                const field = assetType === 'logo' ? 'logo_url' : 'stamp_url';
+                await persistCompanyUpdate({ [field]: savedUrl });
+                applyCompanyBrandingBadges();
                 renderCompanyAssetPreviews();
                 renderIDCard();
-                showToast(`${assetType === 'stamp' ? 'Stempel' : 'Foto profil'} perusahaan berhasil disimpan!`, 'success');
+                showToast(`${assetType === 'logo' ? 'Foto profil' : 'Stempel'} perusahaan berhasil disimpan!`, 'success');
             } catch (err) {
-                showToast(err.message || 'Gagal mengunggah aset perusahaan.', 'error');
+                showToast(err.message || 'Gagal mengunggah gambar perusahaan.', 'error');
             } finally {
                 event.target.value = '';
             }
         }
 
         async function removeCompanyAsset(assetType) {
-            if (!currentCompany?.id) return;
-            const fieldName = assetType === 'stamp' ? 'stamp_url' : 'logo_url';
-            await persistCompanyUpdate({ [fieldName]: null });
+            const field = assetType === 'logo' ? 'logo_url' : 'stamp_url';
+            if (!currentCompany?.[field]) {
+                return showToast(`Belum ada ${assetType === 'logo' ? 'foto profil' : 'stempel'} perusahaan terpasang.`, 'info');
+            }
+            await persistCompanyUpdate({ [field]: null });
+            applyCompanyBrandingBadges();
             renderCompanyAssetPreviews();
             renderIDCard();
-            showToast(`${assetType === 'stamp' ? 'Stempel' : 'Foto profil'} perusahaan dihapus.`, 'info');
+            showToast(`${assetType === 'logo' ? 'Foto profil' : 'Stempel'} perusahaan dihapus.`, 'info');
         }
 
         document.getElementById('company-settings-form').addEventListener('submit', async (e) => {
             e.preventDefault();
-            if (!currentCompany || !currentCompany.id) return;
             const latRaw = document.getElementById('set-comp-lat').value.trim();
             const lngRaw = document.getElementById('set-comp-lng').value.trim();
             const radRaw = document.getElementById('set-comp-radius').value.trim();
 
-            const patchData = {
+            await persistCompanyUpdate({
                 name: document.getElementById('set-comp-name').value.trim(),
                 address: document.getElementById('set-comp-address').value.trim(),
                 lat: latRaw !== '' ? parseFloat(latRaw) : null,
@@ -5004,466 +4876,200 @@
                 shift1_out: document.getElementById('set-s1-out').value,
                 shift2_in: document.getElementById('set-s2-in').value,
                 shift2_out: document.getElementById('set-s2-out').value
-            };
+            });
 
-            await persistCompanyUpdate(patchData);
             document.getElementById('sidebar-company-name').textContent = currentCompany.name;
             document.getElementById('mobile-header-company').textContent = currentCompany.name;
             document.getElementById('label-shift1-time').textContent = `${currentCompany.shift1_in} - ${currentCompany.shift1_out}`;
             document.getElementById('label-shift2-time').textContent = `${currentCompany.shift2_in} - ${currentCompany.shift2_out}`;
+
             refreshGeolocation(false);
-            updateDashboardUI();
+            updateClockOutAvailability();
             renderIDCard();
-            showToast('Pengaturan kantor & shift berhasil disimpan!', 'success');
+            showToast('Pengaturan kantor & jadwal shift diperbarui!', 'success');
         });
 
         // ==========================================
-        // 15. SUPER AKUN PEMILIK APLIKASI (SUPER OWNER)
+        // 13. NOTIFICATIONS, ABOUT FEEDBACK & AUTO-FREEZE 25 DAYS
         // ==========================================
-        let soCompositionChartInstance = null;
-        let soQuotaChartInstance = null;
+        async function addNotification(companyId, userId, title, message) {
+            const notifs = getStore(STORAGE_KEYS.NOTIFS);
+            const newNotif = {
+                id: generateId('NTF'),
+                company_id: companyId,
+                user_id: userId,
+                title,
+                message,
+                read: false,
+                created_at: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+            };
+            notifs.unshift(newNotif);
+            setStore(STORAGE_KEYS.NOTIFS, notifs);
+            if (supabaseClient && navigator.onLine) {
+                const { error: nErr } = await supabaseClient.from('notifications').upsert([newNotif], { onConflict: 'id' });
+                if (nErr) logSupabaseError('addNotification', nErr);
+            }
+            renderNotifications();
+        }
+
+        function renderNotifications() {
+            if (!currentUser || !currentCompany) return;
+            const isOwner = isSuperOwnerUser(currentUser);
+            const activeCompId = currentCompany.id || null;
+            const notifs = getStore(STORAGE_KEYS.NOTIFS).filter(n =>
+                (activeCompId ? n.company_id === activeCompId : n.user_id === currentUser.id) &&
+                (!n.user_id || n.user_id === currentUser.id || (!isOwner && currentUser.role === 'admin'))
+            );
+            const unread = notifs.filter(n => !n.read).length;
+            document.getElementById('mobile-notif-badge').classList.toggle('hidden', unread === 0);
+            document.getElementById('desktop-notif-badge').classList.toggle('hidden', unread === 0);
+
+            const list = document.getElementById('notifications-list');
+            list.innerHTML = notifs.length ? notifs.map(n => `
+                <div class="p-3.5 rounded-2xl border ${n.read ? 'border-slate-200 bg-white' : 'border-brand-200 bg-brand-50/40'} flex items-start justify-between gap-3">
+                    <div>
+                        <div class="font-extrabold text-xs text-slate-900">${escapeHtml(n.title)}</div>
+                        <p class="text-xs text-slate-600 mt-0.5">${escapeHtml(n.message)}</p>
+                    </div>
+                    <span class="text-[10px] font-semibold text-slate-400 shrink-0">${escapeHtml(n.created_at)}</span>
+                </div>
+            `).join('') : '<div class="text-center text-xs text-slate-400 py-8">Belum ada notifikasi baru.</div>';
+        }
+
+        async function markAllNotificationsRead() {
+            const notifs = getStore(STORAGE_KEYS.NOTIFS);
+            notifs.forEach(n => n.read = true);
+            setStore(STORAGE_KEYS.NOTIFS, notifs);
+            if (supabaseClient && navigator.onLine && notifs.length > 0) {
+                const { error: mErr } = await supabaseClient.from('notifications').upsert(notifs, { onConflict: 'id' });
+                if (mErr) logSupabaseError('markAllNotificationsRead', mErr);
+            }
+            renderNotifications();
+        }
+
+        document.getElementById('app-feedback-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!currentUser || !currentCompany) return;
+            const category = document.getElementById('feedback-category').value;
+            const message = document.getElementById('feedback-message').value.trim();
+            if (!message) return;
+
+            const feedbacks = getStore(STORAGE_KEYS.FEEDBACKS);
+            const newFb = {
+                id: generateId('FB'),
+                company_id: currentCompany.id || null,
+                user_id: currentUser.id,
+                user_name: currentUser.name,
+                category,
+                message,
+                created_at: new Date().toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })
+            };
+            feedbacks.unshift(newFb);
+            setStore(STORAGE_KEYS.FEEDBACKS, feedbacks);
+            if (supabaseClient && navigator.onLine) {
+                const { error: fbErr } = await supabaseClient.from('app_feedbacks').upsert([newFb], { onConflict: 'id' });
+                if (fbErr) logSupabaseError('app-feedback', fbErr);
+            }
+            e.target.reset();
+            renderFeedbackList();
+            showToast('Terima kasih! Saran dan masukan Anda telah tercatat.', 'success');
+        });
+
+        function renderFeedbackList() {
+            if (!currentUser || !currentCompany) return;
+            const listEl = document.getElementById('feedback-history-list');
+            if (!listEl) return;
+
+            const activeCompId = currentCompany.id || null;
+            const items = getStore(STORAGE_KEYS.FEEDBACKS)
+                .filter(f => (activeCompId ? f.company_id === activeCompId : f.user_id === currentUser.id) && f.user_id === currentUser.id)
+                .slice(0, 5);
+
+            if (!items.length) {
+                listEl.innerHTML = '<div class="text-[11px] text-slate-400 text-center py-2">Belum ada saran yang dikirim dari akun Anda.</div>';
+                return;
+            }
+
+            listEl.innerHTML = `
+                <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Riwayat Saran Terakhir</div>
+                ${items.map(f => `
+                    <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="font-bold text-brand-600">${escapeHtml(f.category)}</span>
+                            <span class="text-[10px] text-slate-400">${escapeHtml(f.created_at)}</span>
+                        </div>
+                        <p class="text-slate-700 mt-1">${escapeHtml(f.message)}</p>
+                    </div>
+                `).join('')}
+            `;
+        }
+
+        function checkAutoFreeze25Days() {
+            if (!currentUser || !currentCompany?.id || isSuperOwnerUser(currentUser) || currentUser.role === 'admin' || currentUser.status === 'frozen') return;
+            const logs = getStore(STORAGE_KEYS.LOGS).filter(l => l.user_id === currentUser.id);
+            const leaves = getStore(STORAGE_KEYS.LEAVES).filter(lv => lv.user_id === currentUser.id && lv.status === 'approved');
+
+            if (!logs.length) return;
+
+            const sortedDates = logs.map(l => l.date).sort();
+            const lastLogDate = new Date(sortedDates[sortedDates.length - 1]);
+            const today = new Date();
+            let unexcusedWorkdays = 0;
+
+            const cursor = new Date(lastLogDate);
+            cursor.setDate(cursor.getDate() + 1);
+
+            while (cursor < today) {
+                const day = cursor.getDay();
+                const dateStr = cursor.toISOString().split('T')[0];
+                const isWeekend = (day === 0 || day === 6);
+                const hasApprovedLeave = leaves.some(lv => dateStr >= lv.start_date && dateStr <= lv.end_date);
+
+                if (!isWeekend && !hasApprovedLeave) {
+                    unexcusedWorkdays++;
+                }
+                cursor.setDate(cursor.getDate() + 1);
+            }
+
+            if (unexcusedWorkdays >= 25) {
+                const users = getStore(STORAGE_KEYS.USERS);
+                const target = users.find(u => u.id === currentUser.id);
+                if (target) {
+                    target.status = 'frozen';
+                    setStore(STORAGE_KEYS.USERS, users);
+                    currentUser.status = 'frozen';
+                }
+            }
+        }
+
+        // ==========================================
+        // 13B. PANEL SUPER OWNER (EXCLUSIVELY absenkitaofficial@gmail.com)
+        // ==========================================
+        let soCloudCompositionPieInstance = null;
+        let soCloudQuotaPieInstance = null;
+        const CLOUD_STORAGE_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MB Supabase Free Tier Cloud Storage Quota
 
         function formatRupiah(amount) {
             return 'Rp ' + Number(amount || 0).toLocaleString('id-ID');
         }
 
-        function formatBytesReadable(bytes) {
-            const b = Number(bytes || 0);
-            if (b < 1024) return `${b} B`;
-            if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-            return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+        function formatStorageBytes(bytes) {
+            const num = Number(bytes || 0);
+            if (num >= 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+            if (num >= 1024) return `${(num / 1024).toFixed(2)} KB`;
+            return `${num} B`;
         }
 
-        function getCompanyOperationalStatus(comp) {
-            const raw = (comp.operational_status || 'active').toLowerCase();
-            if (raw === 'frozen' || raw === 'sanctioned' || raw === 'active') return raw;
-            return 'active';
-        }
-
-        function getCompanyPaymentStatus(comp, payments) {
-            const compPays = payments.filter(p => p.company_id === comp.id);
-            if (compPays.length > 0) {
-                if (compPays.some(p => p.status === 'Tertunggak')) return 'Tertunggak';
-                if (compPays.some(p => p.status === 'Menunggu')) return 'Menunggu';
-                if (compPays.some(p => p.status === 'Lunas')) return 'Lunas';
+        function getJsonByteSize(data) {
+            try {
+                return new Blob([JSON.stringify(data ?? null)]).size;
+            } catch {
+                return JSON.stringify(data ?? null).length;
             }
-            return comp.payment_status || 'Menunggu';
-        }
-
-        function computeCloudStorageBreakdown() {
-            const companies = getStore(STORAGE_KEYS.COMPANIES);
-            const users = getStore(STORAGE_KEYS.USERS).filter(u => !isHiddenOwnerRecord(u));
-            const logs = getStore(STORAGE_KEYS.LOGS).filter(l => !isHiddenOwnerRecord(l));
-            const leaves = getStore(STORAGE_KEYS.LEAVES);
-            const chats = getStore(STORAGE_KEYS.CHATS);
-            const docPhotosMap = getStore(STORAGE_KEYS.DOC_PHOTOS, {});
-            const payments = getStore(STORAGE_KEYS.PAYMENTS);
-
-            const byteSizeOf = (obj) => {
-                try {
-                    return new Blob([JSON.stringify(obj)]).size;
-                } catch {
-                    return String(obj || '').length;
-                }
-            };
-
-            const compBytes = byteSizeOf(companies);
-            const userBytes = byteSizeOf(users);
-            const attendanceBytes = byteSizeOf(logs) + byteSizeOf(leaves);
-            const chatBytes = byteSizeOf(chats);
-            const mediaBytes = byteSizeOf(docPhotosMap) +
-                users.reduce((acc, u) => acc + (isSafePhotoUrl(u.photo_url) ? u.photo_url.length : 0), 0) +
-                companies.reduce((acc, c) => acc + ((isSafePhotoUrl(c.logo_url) ? c.logo_url.length : 0) + (isSafePhotoUrl(c.stamp_url) ? c.stamp_url.length : 0)), 0);
-            const financeBytes = byteSizeOf(payments);
-
-            const totalUsedBytes = compBytes + userBytes + attendanceBytes + chatBytes + mediaBytes + financeBytes;
-            const totalQuotaBytes = 500 * 1024 * 1024;
-            const usedPct = Math.min(100, Number(((totalUsedBytes / totalQuotaBytes) * 100).toFixed(2)));
-            const remainingBytes = Math.max(0, totalQuotaBytes - totalUsedBytes);
-
-            return {
-                compBytes,
-                userBytes,
-                attendanceBytes,
-                chatBytes,
-                mediaBytes,
-                financeBytes,
-                totalUsedBytes,
-                totalQuotaBytes,
-                usedPct,
-                remainingBytes
-            };
-        }
-
-        function renderCloudStoragePieCharts(storageInfo) {
-            const compCanvas = document.getElementById('soCloudCompositionPieChart');
-            const quotaCanvas = document.getElementById('soCloudQuotaPieChart');
-            if (!compCanvas || !quotaCanvas || typeof Chart === 'undefined') return;
-
-            const categories = [
-                { label: 'Perusahaan', bytes: storageInfo.compBytes, color: '#dc2626' },
-                { label: 'Karyawan', bytes: storageInfo.userBytes, color: '#0284c7' },
-                { label: 'Absensi & Cuti', bytes: storageInfo.attendanceBytes, color: '#10b981' },
-                { label: 'Room Chat', bytes: storageInfo.chatBytes, color: '#8b5cf6' },
-                { label: 'Foto & Aset Media', bytes: storageInfo.mediaBytes, color: '#f59e0b' },
-                { label: 'Pembayaran', bytes: storageInfo.financeBytes, color: '#0f172a' }
-            ];
-
-            const compDataValues = categories.map(c => Math.max(c.bytes, c.bytes > 0 ? 64 : 16));
-
-            if (soCompositionChartInstance) {
-                soCompositionChartInstance.data.labels = categories.map(c => c.label);
-                soCompositionChartInstance.data.datasets[0].data = compDataValues;
-                soCompositionChartInstance.data.datasets[0].backgroundColor = categories.map(c => c.color);
-                soCompositionChartInstance.update('none');
-            } else {
-                soCompositionChartInstance = new Chart(compCanvas.getContext('2d'), {
-                    type: 'pie',
-                    data: {
-                        labels: categories.map(c => c.label),
-                        datasets: [{
-                            data: compDataValues,
-                            backgroundColor: categories.map(c => c.color),
-                            borderColor: '#ffffff',
-                            borderWidth: 2
-                        }]
-                    },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: {
-                            legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
-                            tooltip: {
-                                callbacks: {
-                                    label: (ctx) => {
-                                        const actual = categories[ctx.dataIndex]?.bytes || 0;
-                                        return ` ${ctx.label}: ${formatBytesReadable(actual)}`;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            const usedDisplayVal = Math.max(storageInfo.usedPct, storageInfo.totalUsedBytes > 0 ? 0.15 : 0);
-            const freeDisplayVal = Math.max(0, Number((100 - usedDisplayVal).toFixed(2)));
-
-            if (soQuotaChartInstance) {
-                soQuotaChartInstance.data.datasets[0].data = [usedDisplayVal, freeDisplayVal];
-                soQuotaChartInstance.update('none');
-            } else {
-                soQuotaChartInstance = new Chart(quotaCanvas.getContext('2d'), {
-                    type: 'pie',
-                    data: {
-                        labels: ['Terpakai (%)', 'Tersedia (%)'],
-                        datasets: [{
-                            data: [usedDisplayVal, freeDisplayVal],
-                            backgroundColor: ['#4f46e5', '#e2e8f0'],
-                            borderColor: '#ffffff',
-                            borderWidth: 2
-                        }]
-                    },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: {
-                            legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } },
-                            tooltip: {
-                                callbacks: {
-                                    label: (ctx) => {
-                                        if (ctx.dataIndex === 0) {
-                                            return ` Terpakai: ${storageInfo.usedPct}% (${formatBytesReadable(storageInfo.totalUsedBytes)})`;
-                                        }
-                                        return ` Tersedia: ${freeDisplayVal}% (${formatBytesReadable(storageInfo.remainingBytes)})`;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            const metricsContainer = document.getElementById('so-cloud-storage-metrics-list');
-            if (metricsContainer) {
-                metricsContainer.innerHTML = categories.map(c => {
-                    const pctCat = storageInfo.totalUsedBytes > 0
-                        ? ((c.bytes / storageInfo.totalUsedBytes) * 100).toFixed(1)
-                        : '0.0';
-                    return `
-                        <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-between">
-                            <div class="flex items-center gap-2 min-w-0">
-                                <span class="w-3 h-3 rounded-full shrink-0" style="background:${c.color}"></span>
-                                <span class="font-bold text-slate-800 truncate">${escapeHtml(c.label)}</span>
-                            </div>
-                            <div class="text-right shrink-0">
-                                <div class="font-extrabold text-slate-900">${formatBytesReadable(c.bytes)}</div>
-                                <div class="text-[10px] text-slate-500">${pctCat}% data</div>
-                            </div>
-                        </div>
-                    `;
-                }).join('');
-            }
-        }
-
-        function refreshSuperOwnerPanel() {
-            if (!isSuperOwnerUser(currentUser)) return;
-            const companies = getStore(STORAGE_KEYS.COMPANIES);
-            const allUsers = getStore(STORAGE_KEYS.USERS).filter(u => !isHiddenOwnerRecord(u));
-            const payments = getStore(STORAGE_KEYS.PAYMENTS);
-            const logs = getStore(STORAGE_KEYS.LOGS).filter(l => !isHiddenOwnerRecord(l));
-            const storageInfo = computeCloudStorageBreakdown();
-
-            const activeComps = companies.filter(c => getCompanyOperationalStatus(c) === 'active').length;
-            const frozenComps = companies.filter(c => getCompanyOperationalStatus(c) === 'frozen').length;
-            const sanctionedComps = companies.filter(c => getCompanyOperationalStatus(c) === 'sanctioned').length;
-
-            const totalEmpCount = allUsers.length;
-            const avgEmpPerComp = companies.length > 0 ? (totalEmpCount / companies.length).toFixed(1) : '0.0';
-
-            const paidPayments = payments.filter(p => p.status === 'Lunas');
-            const totalPaidAmount = paidPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
-            const pendingPayCount = payments.filter(p => p.status === 'Menunggu').length;
-            const overduePayCount = payments.filter(p => p.status === 'Tertunggak').length;
-
-            document.getElementById('so-kpi-companies-total').textContent = `${companies.length} Perusahaan`;
-            document.getElementById('so-kpi-companies-breakdown').textContent = `${activeComps} Aktif • ${frozenComps} Beku • ${sanctionedComps} Sanksi`;
-
-            document.getElementById('so-kpi-employees-total').textContent = `${totalEmpCount} Karyawan`;
-            document.getElementById('so-kpi-employees-avg').textContent = `Rata-rata ${avgEmpPerComp} staf / perusahaan`;
-
-            document.getElementById('so-kpi-revenue-paid').textContent = formatRupiah(totalPaidAmount);
-            document.getElementById('so-kpi-payment-health').textContent = `${paidPayments.length} Lunas • ${pendingPayCount} Menunggu • ${overduePayCount} Tertunggak`;
-
-            document.getElementById('so-kpi-cloud-used').textContent = formatBytesReadable(storageInfo.totalUsedBytes);
-            document.getElementById('so-kpi-cloud-quota-label').textContent = `${storageInfo.usedPct}% terpakai dari ${formatBytesReadable(storageInfo.totalQuotaBytes)}`;
-
-            const analyticsBanner = document.getElementById('so-company-analytics-banner');
-            if (companies.length === 0) {
-                analyticsBanner.innerHTML = '<strong>Analisa Perusahaan Terdaftar:</strong> Saat ini belum ada perusahaan terdaftar di sistem. Setiap perusahaan baru yang mendaftar akan otomatis tampil beserta jumlah karyawan, status pembayaran, dan kontrol operasional.';
-            } else {
-                const sortedBySize = [...companies].sort((a, b) => {
-                    const cA = allUsers.filter(u => u.company_id === a.id).length;
-                    const cB = allUsers.filter(u => u.company_id === b.id).length;
-                    return cB - cA;
-                });
-                const topComp = sortedBySize[0];
-                const topCompCount = allUsers.filter(u => u.company_id === topComp.id).length;
-                const nonPaidComps = companies.filter(c => getCompanyPaymentStatus(c, payments) !== 'Lunas').length;
-                analyticsBanner.innerHTML = `
-                    <strong>Analisa Jumlah Perusahaan Terdaftar (${companies.length} Perusahaan):</strong>
-                    Terdapat <strong>${activeComps}</strong> perusahaan aktif, <strong>${frozenComps}</strong> dibekukan, dan <strong>${sanctionedComps}</strong> dikenakan sanksi.
-                    Perusahaan dengan jumlah karyawan terbanyak adalah <strong>${escapeHtml(topComp.name)}</strong> (${topCompCount} karyawan).
-                    Sebanyak <strong>${nonPaidComps}</strong> perusahaan memiliki status pembayaran belum lunas / menunggu verifikasi.
-                `;
-            }
-
-            const compSearch = (document.getElementById('so-comp-search')?.value || '').trim().toLowerCase();
-            const compStatusFilter = document.getElementById('so-comp-status-filter')?.value || 'ALL';
-            const filteredCompanies = companies.filter(c => {
-                const opStatus = getCompanyOperationalStatus(c);
-                if (compStatusFilter !== 'ALL' && opStatus !== compStatusFilter) return false;
-                if (!compSearch) return true;
-                return (
-                    (c.name || '').toLowerCase().includes(compSearch) ||
-                    (c.code || '').toLowerCase().includes(compSearch) ||
-                    (c.official_email || '').toLowerCase().includes(compSearch)
-                );
-            });
-
-            const compTbody = document.getElementById('so-companies-tbody');
-            if (!filteredCompanies.length) {
-                compTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-400">Tidak ada data perusahaan yang sesuai filter.</td></tr>';
-            } else {
-                compTbody.innerHTML = filteredCompanies.map(c => {
-                    const opStatus = getCompanyOperationalStatus(c);
-                    const empCount = allUsers.filter(u => u.company_id === c.id).length;
-                    const payStatus = getCompanyPaymentStatus(c, payments);
-                    const compTotalPaid = payments
-                        .filter(p => p.company_id === c.id && p.status === 'Lunas')
-                        .reduce((s, p) => s + Number(p.amount || 0), 0);
-
-                    const statusBadge = opStatus === 'frozen'
-                        ? '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-red-100 text-red-700">Dibekukan</span>'
-                        : opStatus === 'sanctioned'
-                            ? '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800">Kena Sanksi</span>'
-                            : '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-700">Aktif</span>';
-
-                    const payBadge = payStatus === 'Lunas'
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : payStatus === 'Tertunggak'
-                            ? 'bg-red-100 text-red-800'
-                            : 'bg-amber-100 text-amber-800';
-
-                    return `
-                        <tr class="hover:bg-slate-50/90 align-top">
-                            <td class="py-3 px-3">
-                                <div class="font-extrabold text-slate-900">${escapeHtml(c.name)}</div>
-                                <div class="text-[10px] font-mono text-brand-600 font-bold">${escapeHtml(c.code)}</div>
-                                <div class="text-[10px] text-slate-500">${escapeHtml(c.address || '-')}</div>
-                                ${c.sanction_note ? `<div class="text-[10px] text-amber-700 font-semibold mt-0.5">Catatan: ${escapeHtml(c.sanction_note)}</div>` : ''}
-                            </td>
-                            <td class="py-3 px-3 font-semibold text-slate-700">${escapeHtml(c.official_email || '-')}</td>
-                            <td class="py-3 px-3 font-extrabold text-slate-900">${empCount} <span class="text-[10px] font-semibold text-slate-500">orang</span></td>
-                            <td class="py-3 px-3">
-                                <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${payBadge}">${escapeHtml(payStatus)}</span>
-                                <div class="text-[10px] font-bold text-slate-600 mt-1">${formatRupiah(compTotalPaid)}</div>
-                            </td>
-                            <td class="py-3 px-3">${statusBadge}</td>
-                            <td class="py-3 px-3 text-right">
-                                <div class="inline-flex flex-wrap justify-end gap-1.5">
-                                    <button type="button" onclick="openCompanyEditor('${escapeHtml(c.id)}')" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-bold">Pengaturan</button>
-                                    <button type="button" onclick="setCompanyOperationalStatus('${escapeHtml(c.id)}', '${opStatus === 'frozen' ? 'active' : 'frozen'}')" class="px-2.5 py-1 rounded-lg ${opStatus === 'frozen' ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100' : 'bg-red-50 text-red-700 hover:bg-red-100'} text-[11px] font-bold">
-                                        ${opStatus === 'frozen' ? 'Buka Beku' : 'Bekukan'}
-                                    </button>
-                                    <button type="button" onclick="setCompanyOperationalStatus('${escapeHtml(c.id)}', '${opStatus === 'sanctioned' ? 'active' : 'sanctioned'}')" class="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-bold">
-                                        ${opStatus === 'sanctioned' ? 'Cabut Sanksi' : 'Sanksi'}
-                                    </button>
-                                    <button type="button" onclick="deleteCompanyAsSuperOwner('${escapeHtml(c.id)}')" class="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold">Hapus</button>
-                                </div>
-                            </td>
-                        </tr>
-                    `;
-                }).join('');
-            }
-
-            const empCompSelect = document.getElementById('so-emp-company-filter');
-            const prevEmpCompFilter = empCompSelect.value;
-            empCompSelect.innerHTML = '<option value="ALL">Semua Perusahaan</option>' +
-                companies.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('');
-            if (prevEmpCompFilter && (prevEmpCompFilter === 'ALL' || companies.some(c => c.id === prevEmpCompFilter))) {
-                empCompSelect.value = prevEmpCompFilter;
-            }
-
-            const empSearch = (document.getElementById('so-emp-search')?.value || '').trim().toLowerCase();
-            const companyMap = new Map(companies.map(c => [c.id, c]));
-
-            const filteredEmployees = allUsers.filter(u => {
-                if (empCompSelect.value !== 'ALL' && u.company_id !== empCompSelect.value) return false;
-                if (!empSearch) return true;
-                const compName = companyMap.get(u.company_id)?.name || '';
-                return (
-                    (u.name || '').toLowerCase().includes(empSearch) ||
-                    (u.division || '').toLowerCase().includes(empSearch) ||
-                    compName.toLowerCase().includes(empSearch)
-                );
-            });
-
-            const empTbody = document.getElementById('so-company-employees-tbody');
-            if (!filteredEmployees.length) {
-                empTbody.innerHTML = '<tr><td colspan="7" class="py-8 text-center text-slate-400">Belum ada karyawan terdaftar pada perusahaan yang dipilih.</td></tr>';
-            } else {
-                empTbody.innerHTML = filteredEmployees.map(u => {
-                    const comp = companyMap.get(u.company_id);
-                    const compName = comp?.name || 'Perusahaan Tidak Terdeteksi';
-                    const compPayStatus = comp ? getCompanyPaymentStatus(comp, payments) : 'Menunggu';
-                    const compPaidNominal = comp
-                        ? payments.filter(p => p.company_id === comp.id && p.status === 'Lunas').reduce((s, p) => s + Number(p.amount || 0), 0)
-                        : 0;
-                    const isEmpFrozen = u.status === 'frozen';
-
-                    return `
-                        <tr class="hover:bg-slate-50/90">
-                            <td class="py-3 px-3">
-                                <div class="font-extrabold text-slate-900">${escapeHtml(u.name)}</div>
-                                <div class="text-[10px] font-mono text-slate-500">${escapeHtml(u.nip)} • ${escapeHtml(u.email)}</div>
-                            </td>
-                            <td class="py-3 px-3 font-bold text-slate-800">${escapeHtml(compName)}</td>
-                            <td class="py-3 px-3">
-                                <div class="font-semibold text-slate-800">${escapeHtml(u.division || '-')}</div>
-                                <div class="text-[10px] uppercase font-bold text-slate-400">${escapeHtml(u.role === 'admin' ? 'Admin Perusahaan' : 'Karyawan')}</div>
-                            </td>
-                            <td class="py-3 px-3 font-extrabold text-slate-900">${formatRupiah(compPaidNominal)}</td>
-                            <td class="py-3 px-3">
-                                <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${compPayStatus === 'Lunas' ? 'bg-emerald-100 text-emerald-800' : compPayStatus === 'Tertunggak' ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-800'}">
-                                    ${escapeHtml(compPayStatus)}
-                                </span>
-                            </td>
-                            <td class="py-3 px-3">
-                                <span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${isEmpFrozen ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}">
-                                    ${isEmpFrozen ? 'Tidak Aktif (Beku)' : 'Aktif'}
-                                </span>
-                            </td>
-                            <td class="py-3 px-3 text-right">
-                                <div class="inline-flex gap-1.5">
-                                    <button type="button" onclick="toggleFreezeEmployeeAsSuperOwner('${escapeHtml(u.id)}')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold ${isEmpFrozen ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100' : 'bg-amber-50 text-amber-800 hover:bg-amber-100'}">
-                                        ${isEmpFrozen ? 'Aktifkan' : 'Bekukan'}
-                                    </button>
-                                    <button type="button" onclick="deleteEmployeeAsSuperOwner('${escapeHtml(u.id)}')" class="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold">Hapus</button>
-                                </div>
-                            </td>
-                        </tr>
-                    `;
-                }).join('');
-            }
-
-            renderCloudStoragePieCharts(storageInfo);
-
-            const analysisContainer = document.getElementById('so-professional-analysis-cards');
-            const totalLogsCount = logs.length;
-            const collectionRate = payments.length > 0
-                ? Math.round((paidPayments.length / payments.length) * 100)
-                : 0;
-            analysisContainer.innerHTML = `
-                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                    <div class="font-extrabold text-slate-900">1. Tingkat Pelunasan Pembayaran Aplikasi</div>
-                    <p class="text-slate-600 mt-1">Rasio tagihan berstatus Lunas saat ini sebesar <strong>${collectionRate}%</strong> (${paidPayments.length} dari ${payments.length} catatan). Perusahaan dengan status Tertunggak disarankan ditinjau atau dikenai sanksi administratif bila melewati batas tenggat.</p>
-                </div>
-                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                    <div class="font-extrabold text-slate-900">2. Kapasitas & Pertumbuhan Database Cloud</div>
-                    <p class="text-slate-600 mt-1">Total data tersimpan saat ini <strong>${formatBytesReadable(storageInfo.totalUsedBytes)}</strong> (${storageInfo.usedPct}% kuota) dengan <strong>${totalLogsCount}</strong> log kehadiran tercatat di seluruh workspace.</p>
-                </div>
-                <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                    <div class="font-extrabold text-slate-900">3. Stabilitas Operasional Multi-Perusahaan</div>
-                    <p class="text-slate-600 mt-1"><strong>${activeComps}</strong> perusahaan berjalan normal, sementara <strong>${frozenComps + sanctionedComps}</strong> perusahaan berada pada status pembekuan/sanksi.</p>
-                </div>
-            `;
-
-            const payCompSelect = document.getElementById('so-pay-company');
-            payCompSelect.innerHTML = companies.length
-                ? companies.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('')
-                : '<option value="">Belum ada perusahaan</option>';
-
-            const payAnalysisBox = document.getElementById('so-payment-analysis');
-            const totalAllBilled = payments.reduce((s, p) => s + Number(p.amount || 0), 0);
-            const totalPendingOrOverdue = payments
-                .filter(p => p.status !== 'Lunas')
-                .reduce((s, p) => s + Number(p.amount || 0), 0);
-            payAnalysisBox.innerHTML = `
-                <strong>Analisa Kas Pembayaran:</strong> Total tagihan tercatat <strong>${formatRupiah(totalAllBilled)}</strong> •
-                Dana diterima (Lunas): <strong class="text-emerald-800">${formatRupiah(totalPaidAmount)}</strong> •
-                Potensi tertunda/tertunggak: <strong class="text-red-700">${formatRupiah(totalPendingOrOverdue)}</strong>.
-            `;
-
-            const payTbody = document.getElementById('so-payments-tbody');
-            if (!payments.length) {
-                payTbody.innerHTML = '<tr><td colspan="5" class="py-5 text-center text-slate-400">Belum ada catatan pembayaran perusahaan ke aplikasi.</td></tr>';
-            } else {
-                payTbody.innerHTML = payments.map(p => {
-                    const comp = companyMap.get(p.company_id);
-                    const pBadge = p.status === 'Lunas'
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : p.status === 'Tertunggak'
-                            ? 'bg-red-100 text-red-800'
-                            : 'bg-amber-100 text-amber-800';
-                    return `
-                        <tr class="hover:bg-slate-50">
-                            <td class="py-2 px-2 text-slate-600">${escapeHtml(p.date || '-')}</td>
-                            <td class="py-2 px-2"><div class="font-bold text-slate-900">${escapeHtml(comp?.name || p.company_name || '-')}</div><div class="text-[10px] text-slate-400">${escapeHtml(p.plan || '-')}</div></td>
-                            <td class="py-2 px-2 font-extrabold text-slate-900">${formatRupiah(p.amount)}</td>
-                            <td class="py-2 px-2"><span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold ${pBadge}">${escapeHtml(p.status)}</span></td>
-                            <td class="py-2 px-2 text-right">
-                                <button type="button" onclick="deleteAppPaymentRecord('${escapeHtml(p.id)}')" class="text-[11px] font-bold text-red-600 hover:underline">Hapus</button>
-                            </td>
-                        </tr>
-                    `;
-                }).join('');
-            }
-
-            lucide.createIcons();
         }
 
         function openCompanyEditor(companyId) {
+            if (!isSuperOwnerUser(currentUser)) return;
             const comp = getStore(STORAGE_KEYS.COMPANIES).find(c => c.id === companyId);
             if (!comp) return;
             document.getElementById('so-edit-comp-id').value = comp.id;
@@ -5476,54 +5082,59 @@
         }
 
         function closeCompanyEditor() {
-            document.getElementById('so-company-edit-panel').classList.add('hidden');
+            const panel = document.getElementById('so-company-edit-panel');
+            if (panel) panel.classList.add('hidden');
         }
 
         document.getElementById('so-company-edit-form').addEventListener('submit', async (e) => {
             e.preventDefault();
             if (!isSuperOwnerUser(currentUser)) return;
+
             const compId = document.getElementById('so-edit-comp-id').value;
-            const patch = {
-                name: document.getElementById('so-edit-comp-name').value.trim(),
-                official_email: document.getElementById('so-edit-comp-email').value.trim().toLowerCase(),
-                address: document.getElementById('so-edit-comp-address').value.trim(),
-                payment_status: document.getElementById('so-edit-comp-pay-status').value,
-                sanction_note: document.getElementById('so-edit-comp-sanction-note').value.trim()
-            };
-
             const companies = getStore(STORAGE_KEYS.COMPANIES);
-            const idx = companies.findIndex(c => c.id === compId);
-            if (idx === -1) return;
-            companies[idx] = { ...companies[idx], ...patch };
-            setStore(STORAGE_KEYS.COMPANIES, companies);
+            const target = companies.find(c => c.id === compId);
+            if (!target) return;
 
+            target.name = document.getElementById('so-edit-comp-name').value.trim();
+            target.official_email = document.getElementById('so-edit-comp-email').value.trim().toLowerCase();
+            target.address = document.getElementById('so-edit-comp-address').value.trim();
+            target.payment_status = document.getElementById('so-edit-comp-pay-status').value;
+            target.sanction_note = document.getElementById('so-edit-comp-sanction-note').value.trim();
+
+            setStore(STORAGE_KEYS.COMPANIES, companies);
             if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('companies').update(patch).eq('id', compId);
-                if (error) logSupabaseError('so-company-edit-form', error);
+                const { error } = await supabaseClient.from('companies').update({
+                    name: target.name,
+                    official_email: target.official_email,
+                    address: target.address,
+                    payment_status: target.payment_status,
+                    sanction_note: target.sanction_note
+                }).eq('id', compId);
+                if (error) logSupabaseError('super-owner update company', error);
             }
 
             closeCompanyEditor();
             refreshSuperOwnerPanel();
-            showToast('Pengaturan perusahaan berhasil disimpan!', 'success');
+            showToast(`Pengaturan perusahaan ${target.name} diperbarui.`, 'success');
         });
 
-        async function setCompanyOperationalStatus(companyId, newStatus) {
+        async function setSuperOwnerCompanyStatus(companyId, newStatus) {
             if (!isSuperOwnerUser(currentUser)) return;
             const companies = getStore(STORAGE_KEYS.COMPANIES);
-            const comp = companies.find(c => c.id === companyId);
-            if (!comp) return;
+            const target = companies.find(c => c.id === companyId);
+            if (!target) return;
 
-            let sanctionNote = comp.sanction_note || '';
+            let sanctionNote = target.sanction_note || '';
             if (newStatus === 'sanctioned') {
-                const inputNote = prompt('Masukkan catatan sanksi untuk perusahaan ini (opsional):', sanctionNote || 'Sanksi administratif dari Pemilik Aplikasi');
-                if (inputNote === null) return;
-                sanctionNote = inputNote.trim();
+                const noteInput = prompt(`Masukkan keterangan sanksi untuk ${target.name}:`, sanctionNote || 'Pelanggaran kebijakan / keterlambatan kewajiban');
+                if (noteInput === null) return;
+                sanctionNote = noteInput.trim() || 'Dikenakan Sanksi Administratif';
             } else if (newStatus === 'active') {
                 sanctionNote = '';
             }
 
-            comp.operational_status = newStatus;
-            comp.sanction_note = sanctionNote;
+            target.operational_status = newStatus;
+            target.sanction_note = sanctionNote;
             setStore(STORAGE_KEYS.COMPANIES, companies);
 
             if (supabaseClient && navigator.onLine) {
@@ -5531,283 +5142,595 @@
                     operational_status: newStatus,
                     sanction_note: sanctionNote
                 }).eq('id', companyId);
-                if (error) logSupabaseError('setCompanyOperationalStatus', error);
+                if (error) logSupabaseError('setSuperOwnerCompanyStatus', error);
             }
 
             refreshSuperOwnerPanel();
-            const label = newStatus === 'frozen' ? 'DIBEKUKAN' : newStatus === 'sanctioned' ? 'DIKENAKAN SANKSI' : 'DIAKTIFKAN KEMBALI';
-            showToast(`Status perusahaan ${comp.name}: ${label}.`, 'success');
+            const labelMap = { active: 'Aktif', frozen: 'Dibekukan', sanctioned: 'Dikenakan Sanksi' };
+            showToast(`Status perusahaan ${target.name} diubah menjadi ${labelMap[newStatus] || newStatus}.`, 'success');
         }
 
-        async function deleteCompanyAsSuperOwner(companyId) {
+        async function deleteCompanyBySuperOwner(companyId) {
             if (!isSuperOwnerUser(currentUser)) return;
             const companies = getStore(STORAGE_KEYS.COMPANIES);
-            const targetComp = companies.find(c => c.id === companyId);
-            if (!targetComp) return;
+            const target = companies.find(c => c.id === companyId);
+            if (!target) return;
 
-            const confirmed = confirm(`Hapus permanen perusahaan "${targetComp.name}" beserta seluruh data karyawan, absensi, dan pengajuan terkaitnya?`);
-            if (!confirmed) return;
+            if (!confirm(`Hapus permanen perusahaan "${target.name}" (${target.code}) beserta seluruh karyawan dan datanya?`)) return;
 
-            const nextCompanies = companies.filter(c => c.id !== companyId);
-            const nextUsers = getStore(STORAGE_KEYS.USERS).filter(u => isHiddenOwnerRecord(u) || u.company_id !== companyId);
-            const nextPendings = getStore(STORAGE_KEYS.PENDING).filter(p => p.company_id !== companyId);
-            const nextLogs = getStore(STORAGE_KEYS.LOGS).filter(l => l.company_id !== companyId);
-            const nextLeaves = getStore(STORAGE_KEYS.LEAVES).filter(lv => lv.company_id !== companyId);
-            const nextChats = getStore(STORAGE_KEYS.CHATS).filter(ch => ch.company_id !== companyId);
-            const nextNotifs = getStore(STORAGE_KEYS.NOTIFS).filter(nt => nt.company_id !== companyId);
-            const nextPayments = getStore(STORAGE_KEYS.PAYMENTS).filter(py => py.company_id !== companyId);
+            setStore(STORAGE_KEYS.COMPANIES, companies.filter(c => c.id !== companyId));
+            setStore(STORAGE_KEYS.USERS, getStore(STORAGE_KEYS.USERS).filter(u => u.company_id !== companyId));
+            setStore(STORAGE_KEYS.PENDING, getStore(STORAGE_KEYS.PENDING).filter(p => p.company_id !== companyId));
+            setStore(STORAGE_KEYS.LOGS, getStore(STORAGE_KEYS.LOGS).filter(l => l.company_id !== companyId));
+            setStore(STORAGE_KEYS.LEAVES, getStore(STORAGE_KEYS.LEAVES).filter(lv => lv.company_id !== companyId));
+            setStore(STORAGE_KEYS.CHATS, getStore(STORAGE_KEYS.CHATS).filter(ch => ch.company_id !== companyId));
+            setStore(STORAGE_KEYS.NOTIFS, getStore(STORAGE_KEYS.NOTIFS).filter(nt => nt.company_id !== companyId));
+            setStore(STORAGE_KEYS.PAYMENTS, getStore(STORAGE_KEYS.PAYMENTS).filter(py => py.company_id !== companyId));
 
-            localStorage.setItem(STORAGE_KEYS.COMPANIES, JSON.stringify(nextCompanies));
-            localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(nextUsers));
-            localStorage.setItem(STORAGE_KEYS.PENDING, JSON.stringify(nextPendings));
-            localStorage.setItem(STORAGE_KEYS.LOGS, JSON.stringify(nextLogs));
-            localStorage.setItem(STORAGE_KEYS.LEAVES, JSON.stringify(nextLeaves));
-            localStorage.setItem(STORAGE_KEYS.CHATS, JSON.stringify(nextChats));
-            localStorage.setItem(STORAGE_KEYS.NOTIFS, JSON.stringify(nextNotifs));
-            localStorage.setItem(STORAGE_KEYS.PAYMENTS, JSON.stringify(nextPayments));
-            broadcastLocalSync();
+            const docPhotos = getStore(STORAGE_KEYS.DOC_PHOTOS, {});
+            Object.keys(docPhotos).forEach(k => {
+                if (k.startsWith(`${companyId}::`)) delete docPhotos[k];
+            });
+            setStore(STORAGE_KEYS.DOC_PHOTOS, docPhotos);
 
             if (supabaseClient && navigator.onLine) {
-                try {
-                    await Promise.all([
-                        supabaseClient.from('attendance_logs').delete().eq('company_id', companyId),
-                        supabaseClient.from('leave_requests').delete().eq('company_id', companyId),
-                        supabaseClient.from('team_chats').delete().eq('company_id', companyId),
-                        supabaseClient.from('notifications').delete().eq('company_id', companyId),
-                        supabaseClient.from('pending_registrations').delete().eq('company_id', companyId),
-                        supabaseClient.from('app_payments').delete().eq('company_id', companyId),
-                        supabaseClient.from('users').delete().eq('company_id', companyId),
-                        supabaseClient.from('companies').delete().eq('id', companyId)
-                    ]);
-                } catch (err) {
-                    logSupabaseError('deleteCompanyAsSuperOwner', err);
-                }
+                await Promise.all([
+                    supabaseClient.from('attendance_logs').delete().eq('company_id', companyId),
+                    supabaseClient.from('leave_requests').delete().eq('company_id', companyId),
+                    supabaseClient.from('team_chats').delete().eq('company_id', companyId),
+                    supabaseClient.from('notifications').delete().eq('company_id', companyId),
+                    supabaseClient.from('documentation_photos').delete().eq('company_id', companyId),
+                    supabaseClient.from('pending_registrations').delete().eq('company_id', companyId),
+                    supabaseClient.from('app_payments').delete().eq('company_id', companyId),
+                    supabaseClient.from('users').delete().eq('company_id', companyId),
+                    supabaseClient.from('companies').delete().eq('id', companyId)
+                ]);
             }
 
             refreshSuperOwnerPanel();
-            showToast(`Perusahaan "${targetComp.name}" berhasil dihapus.`, 'success');
+            showToast(`Perusahaan ${target.name} dan seluruh datanya berhasil dihapus.`, 'info');
         }
 
-        async function toggleFreezeEmployeeAsSuperOwner(userId) {
+        async function toggleEmployeeStatusBySuperOwner(userId) {
             if (!isSuperOwnerUser(currentUser)) return;
             const users = getStore(STORAGE_KEYS.USERS);
-            const u = users.find(item => item.id === userId);
-            if (!u || isHiddenOwnerRecord(u)) return;
-            u.status = u.status === 'frozen' ? 'active' : 'frozen';
+            const target = users.find(u => u.id === userId);
+            if (!target || isHiddenOwnerRecord(target)) return;
+
+            target.status = target.status === 'frozen' ? 'active' : 'frozen';
             setStore(STORAGE_KEYS.USERS, users);
 
             if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('users').update({ status: u.status }).eq('id', userId);
-                if (error) logSupabaseError('toggleFreezeEmployeeAsSuperOwner', error);
+                const { error } = await supabaseClient.from('users').update({ status: target.status }).eq('id', userId);
+                if (error) logSupabaseError('toggleEmployeeStatusBySuperOwner', error);
             }
 
             refreshSuperOwnerPanel();
-            showToast(`Status karyawan ${u.name} diperbarui menjadi ${u.status === 'frozen' ? 'BEKU' : 'AKTIF'}.`, 'success');
+            showToast(`Status karyawan ${target.name} diubah menjadi ${target.status === 'frozen' ? 'Dibekukan' : 'Aktif'}.`, 'success');
         }
 
-        async function deleteEmployeeAsSuperOwner(userId) {
+        async function deleteEmployeeBySuperOwner(userId) {
             if (!isSuperOwnerUser(currentUser)) return;
             const users = getStore(STORAGE_KEYS.USERS);
-            const targetUser = users.find(item => item.id === userId);
-            if (!targetUser || isHiddenOwnerRecord(targetUser)) {
-                return showToast('Akun pemilik aplikasi tidak dapat dihapus.', 'error');
-            }
-            if (!confirm(`Hapus permanen karyawan "${targetUser.name}" dari sistem?`)) return;
+            const target = users.find(u => u.id === userId);
+            if (!target || isHiddenOwnerRecord(target)) return;
 
-            const nextUsers = users.filter(item => item.id !== userId);
-            localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(nextUsers));
-            broadcastLocalSync();
+            if (!confirm(`Hapus permanen karyawan "${target.name}" (${target.nip})?`)) return;
+
+            setStore(STORAGE_KEYS.USERS, users.filter(u => u.id !== userId));
+            setStore(STORAGE_KEYS.LOGS, getStore(STORAGE_KEYS.LOGS).filter(l => l.user_id !== userId));
+            setStore(STORAGE_KEYS.LEAVES, getStore(STORAGE_KEYS.LEAVES).filter(lv => lv.user_id !== userId));
+
+            const docPhotos = getStore(STORAGE_KEYS.DOC_PHOTOS, {});
+            Object.keys(docPhotos).forEach(k => {
+                if (k.endsWith(`::${userId}`)) delete docPhotos[k];
+            });
+            setStore(STORAGE_KEYS.DOC_PHOTOS, docPhotos);
 
             if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('users').delete().eq('id', userId);
-                if (error) logSupabaseError('deleteEmployeeAsSuperOwner', error);
+                await Promise.all([
+                    supabaseClient.from('attendance_logs').delete().eq('user_id', userId),
+                    supabaseClient.from('leave_requests').delete().eq('user_id', userId),
+                    supabaseClient.from('users').delete().eq('id', userId)
+                ]);
             }
 
             refreshSuperOwnerPanel();
-            showToast(`Karyawan "${targetUser.name}" berhasil dihapus.`, 'success');
+            showToast(`Karyawan ${target.name} berhasil dihapus.`, 'info');
         }
 
         document.getElementById('so-payment-form').addEventListener('submit', async (e) => {
             e.preventDefault();
             if (!isSuperOwnerUser(currentUser)) return;
-            const compId = document.getElementById('so-pay-company').value;
-            if (!compId) {
-                return showToast('Pilih perusahaan terlebih dahulu.', 'warning');
-            }
-            const comp = getStore(STORAGE_KEYS.COMPANIES).find(c => c.id === compId);
+
+            const compSelect = document.getElementById('so-pay-company');
+            const companyId = compSelect.value;
+            const company = getStore(STORAGE_KEYS.COMPANIES).find(c => c.id === companyId);
+            if (!company) return showToast('Pilih perusahaan terlebih dahulu.', 'warning');
+
             const status = document.getElementById('so-pay-status').value;
             const plan = document.getElementById('so-pay-plan').value.trim();
             const amount = Number(document.getElementById('so-pay-amount').value || 0);
 
-            const record = {
+            const payments = getStore(STORAGE_KEYS.PAYMENTS);
+            const newPay = {
                 id: generateId('PAY'),
-                company_id: compId,
-                company_name: comp?.name || '-',
+                company_id: company.id,
+                company_name: company.name,
                 plan,
                 amount,
                 status,
                 date: getTodayStr()
             };
-
-            const payments = getStore(STORAGE_KEYS.PAYMENTS);
-            payments.unshift(record);
+            payments.unshift(newPay);
             setStore(STORAGE_KEYS.PAYMENTS, payments);
 
-            if (comp) {
-                const companies = getStore(STORAGE_KEYS.COMPANIES);
-                const cIdx = companies.findIndex(c => c.id === compId);
-                if (cIdx !== -1) {
-                    companies[cIdx].payment_status = status;
-                    setStore(STORAGE_KEYS.COMPANIES, companies);
-                    if (supabaseClient && navigator.onLine) {
-                        await supabaseClient.from('companies').update({ payment_status: status }).eq('id', compId);
-                    }
+            // Sinkronkan status pembayaran perusahaan
+            const companies = getStore(STORAGE_KEYS.COMPANIES);
+            const targetComp = companies.find(c => c.id === company.id);
+            if (targetComp) {
+                targetComp.payment_status = status;
+                setStore(STORAGE_KEYS.COMPANIES, companies);
+            }
+
+            if (supabaseClient && navigator.onLine) {
+                const { error } = await supabaseClient.from('app_payments').upsert([newPay], { onConflict: 'id' });
+                if (error) logSupabaseError('so-payment-form', error);
+                if (targetComp) {
+                    await supabaseClient.from('companies').update({ payment_status: status }).eq('id', company.id);
                 }
             }
 
-            if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('app_payments').upsert([record], { onConflict: 'id' });
-                if (error) logSupabaseError('so-payment-form', error);
-            }
-
             e.target.reset();
             refreshSuperOwnerPanel();
-            showToast('Catatan pembayaran perusahaan tersimpan!', 'success');
+            showToast(`Pembayaran dari ${company.name} berhasil dicatat!`, 'success');
         });
 
-        async function deleteAppPaymentRecord(paymentId) {
+        async function toggleSuperOwnerPaymentStatus(payId) {
             if (!isSuperOwnerUser(currentUser)) return;
-            const nextPayments = getStore(STORAGE_KEYS.PAYMENTS).filter(p => p.id !== paymentId);
-            localStorage.setItem(STORAGE_KEYS.PAYMENTS, JSON.stringify(nextPayments));
-            broadcastLocalSync();
-            if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('app_payments').delete().eq('id', paymentId);
-                if (error) logSupabaseError('deleteAppPaymentRecord', error);
+            const payments = getStore(STORAGE_KEYS.PAYMENTS);
+            const item = payments.find(p => p.id === payId);
+            if (!item) return;
+
+            const order = ['Menunggu', 'Lunas', 'Tertunggak'];
+            item.status = order[(order.indexOf(item.status) + 1) % order.length];
+            setStore(STORAGE_KEYS.PAYMENTS, payments);
+
+            const companies = getStore(STORAGE_KEYS.COMPANIES);
+            const targetComp = companies.find(c => c.id === item.company_id);
+            if (targetComp) {
+                targetComp.payment_status = item.status;
+                setStore(STORAGE_KEYS.COMPANIES, companies);
             }
+
+            if (supabaseClient && navigator.onLine) {
+                const { error } = await supabaseClient.from('app_payments').update({ status: item.status }).eq('id', payId);
+                if (error) logSupabaseError('toggleSuperOwnerPaymentStatus', error);
+                if (targetComp) {
+                    await supabaseClient.from('companies').update({ payment_status: item.status }).eq('id', item.company_id);
+                }
+            }
+
             refreshSuperOwnerPanel();
-            showToast('Catatan pembayaran dihapus.', 'info');
+            showToast(`Status pembayaran diperbarui menjadi ${item.status}.`, 'success');
         }
 
-        // ==========================================
-        // 16. ABOUT APLIKASI & SARAN MASUKAN
-        // ==========================================
-        document.getElementById('app-feedback-form').addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const category = document.getElementById('feedback-category').value;
-            const message = document.getElementById('feedback-message').value.trim();
-            if (!message) return;
+        function refreshSuperOwnerPanel() {
+            if (!isSuperOwnerUser(currentUser)) return;
 
-            const entry = {
-                id: generateId('FB'),
-                company_id: currentCompany?.id || null,
-                user_id: currentUser?.id || null,
-                sender_name: currentUser?.name || 'Pengguna',
-                category,
-                message,
-                created_at: new Date().toLocaleString('id-ID')
-            };
+            const companies = getStore(STORAGE_KEYS.COMPANIES, []);
+            const allUsers = getStore(STORAGE_KEYS.USERS, []).filter(u => !isHiddenOwnerRecord(u));
+            const pendings = getStore(STORAGE_KEYS.PENDING, []);
+            const logs = getStore(STORAGE_KEYS.LOGS, []);
+            const leaves = getStore(STORAGE_KEYS.LEAVES, []);
+            const chats = getStore(STORAGE_KEYS.CHATS, []);
+            const notifs = getStore(STORAGE_KEYS.NOTIFS, []);
+            const feedbacks = getStore(STORAGE_KEYS.FEEDBACKS, []);
+            const docPhotos = getStore(STORAGE_KEYS.DOC_PHOTOS, {});
+            const payments = getStore(STORAGE_KEYS.PAYMENTS, []);
 
-            const list = getStore(STORAGE_KEYS.FEEDBACKS);
-            list.unshift(entry);
-            setStore(STORAGE_KEYS.FEEDBACKS, list);
+            // 1. KPI & Analisa Perusahaan
+            const activeComps = companies.filter(c => (c.operational_status || 'active') === 'active').length;
+            const frozenComps = companies.filter(c => c.operational_status === 'frozen').length;
+            const sanctionedComps = companies.filter(c => c.operational_status === 'sanctioned').length;
+            const avgStaffPerComp = companies.length ? (allUsers.length / companies.length).toFixed(1) : '0';
 
-            if (supabaseClient && navigator.onLine) {
-                const { error } = await supabaseClient.from('app_feedbacks').upsert([entry], { onConflict: 'id' });
-                if (error) logSupabaseError('app-feedback-form', error);
+            const paidPayments = payments.filter(p => p.status === 'Lunas');
+            const totalPaidRevenue = paidPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0);
+            const paidCompsCount = companies.filter(c => (c.payment_status || 'Menunggu') === 'Lunas').length;
+            const pendingCompsCount = companies.filter(c => (c.payment_status || 'Menunggu') === 'Menunggu').length;
+            const overdueCompsCount = companies.filter(c => c.payment_status === 'Tertunggak').length;
+
+            document.getElementById('so-kpi-companies-total').textContent = companies.length;
+            document.getElementById('so-kpi-companies-breakdown').textContent = `${activeComps} Aktif • ${frozenComps} Dibekukan • ${sanctionedComps} Sanksi`;
+            document.getElementById('so-kpi-employees-total').textContent = allUsers.length;
+            document.getElementById('so-kpi-employees-avg').textContent = `Rata-rata ${avgStaffPerComp} karyawan / perusahaan`;
+            document.getElementById('so-kpi-revenue-paid').textContent = formatRupiah(totalPaidRevenue);
+            document.getElementById('so-kpi-payment-health').textContent = `${paidCompsCount} Lunas • ${pendingCompsCount} Menunggu • ${overdueCompsCount} Tertunggak`;
+
+            const analyticsBanner = document.getElementById('so-company-analytics-banner');
+            if (analyticsBanner) {
+                const activeRatio = companies.length ? Math.round((activeComps / companies.length) * 100) : 0;
+                const paymentCompliance = companies.length ? Math.round((paidCompsCount / companies.length) * 100) : 0;
+                analyticsBanner.innerHTML = companies.length
+                    ? `<strong>Analisa Jumlah Perusahaan Terdaftar:</strong> Terdapat <strong>${companies.length} perusahaan</strong> terdaftar dengan total <strong>${allUsers.length} karyawan</strong>. Tingkat keaktifan perusahaan mencapai <strong>${activeRatio}%</strong> (${activeComps} aktif, ${frozenComps} dibekukan, ${sanctionedComps} terkena sanksi) dan kepatuhan pembayaran ke aplikasi sebesar <strong>${paymentCompliance}%</strong>.`
+                    : '<strong>Analisa Jumlah Perusahaan Terdaftar:</strong> Belum ada perusahaan yang mendaftar di sistem. Saat perusahaan baru mendaftar, ringkasan jumlah, distribusi karyawan, dan status pembayaran akan muncul otomatis di sini.';
             }
 
-            e.target.reset();
-            renderFeedbackList();
-            showToast('Terima kasih! Saran & masukan Anda telah tersimpan.', 'success');
-        });
-
-        function renderFeedbackList() {
-            const container = document.getElementById('feedback-history-list');
-            if (!container) return;
-            const list = getStore(STORAGE_KEYS.FEEDBACKS).slice(0, 6);
-            if (!list.length) {
-                container.innerHTML = '<div class="text-[11px] text-slate-400">Belum ada saran atau masukan tersimpan.</div>';
-                return;
+            // Populate Company Filter Dropdowns
+            const empCompFilter = document.getElementById('so-emp-company-filter');
+            if (empCompFilter) {
+                const prevFilter = empCompFilter.value;
+                empCompFilter.innerHTML = '<option value="ALL">Semua Perusahaan</option>' +
+                    companies.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('');
+                if (prevFilter && (prevFilter === 'ALL' || companies.some(c => c.id === prevFilter))) {
+                    empCompFilter.value = prevFilter;
+                }
             }
-            container.innerHTML = list.map(item => `
-                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70 text-xs space-y-1">
-                    <div class="flex items-center justify-between gap-2">
-                        <span class="font-extrabold text-slate-800">${escapeHtml(item.category)}</span>
-                        <span class="text-[10px] text-slate-400">${escapeHtml(item.created_at)}</span>
+
+            const payCompSelect = document.getElementById('so-pay-company');
+            if (payCompSelect) {
+                const prevPayComp = payCompSelect.value;
+                payCompSelect.innerHTML = companies.length
+                    ? companies.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`).join('')
+                    : '<option value="">Belum ada perusahaan terdaftar</option>';
+                if (prevPayComp && companies.some(c => c.id === prevPayComp)) {
+                    payCompSelect.value = prevPayComp;
+                }
+            }
+
+            // 2. Render Table Perusahaan Terdaftar
+            const compSearch = (document.getElementById('so-comp-search')?.value || '').toLowerCase().trim();
+            const compStatusFilter = document.getElementById('so-comp-status-filter')?.value || 'ALL';
+            const filteredCompanies = companies.filter(c => {
+                const opStatus = c.operational_status || 'active';
+                if (compStatusFilter !== 'ALL' && opStatus !== compStatusFilter) return false;
+                if (!compSearch) return true;
+                return (
+                    (c.name || '').toLowerCase().includes(compSearch) ||
+                    (c.code || '').toLowerCase().includes(compSearch) ||
+                    (c.official_email || '').toLowerCase().includes(compSearch) ||
+                    (c.address || '').toLowerCase().includes(compSearch)
+                );
+            });
+
+            const compTbody = document.getElementById('so-companies-tbody');
+            if (compTbody) {
+                compTbody.innerHTML = filteredCompanies.length ? filteredCompanies.map(c => {
+                    const empCount = allUsers.filter(u => u.company_id === c.id).length;
+                    const compPayments = payments.filter(p => p.company_id === c.id);
+                    const totalPaidComp = compPayments.filter(p => p.status === 'Lunas').reduce((s, p) => s + Number(p.amount || 0), 0);
+                    const payStatus = c.payment_status || 'Menunggu';
+                    const payBadge = payStatus === 'Lunas'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : payStatus === 'Tertunggak'
+                            ? 'bg-red-100 text-red-800'
+                            : 'bg-amber-100 text-amber-800';
+
+                    const opStatus = c.operational_status || 'active';
+                    const opBadge = opStatus === 'frozen'
+                        ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-700">Dibekukan</span>'
+                        : opStatus === 'sanctioned'
+                            ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800" title="${escapeHtml(c.sanction_note || '')}">Sanksi</span>`
+                            : '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">Aktif</span>';
+
+                    return `
+                        <tr class="hover:bg-slate-50/80">
+                            <td class="py-3 px-3">
+                                <div class="font-extrabold text-slate-900">${escapeHtml(c.name)}</div>
+                                <div class="text-[10px] font-mono font-bold text-brand-600">${escapeHtml(c.code)} • ${escapeHtml(c.address || '-')}</div>
+                            </td>
+                            <td class="py-3 px-3 font-semibold text-slate-700 break-all">${escapeHtml(c.official_email || '-')}</td>
+                            <td class="py-3 px-3 font-extrabold text-slate-900">${empCount} <span class="text-[10px] font-medium text-slate-500">staf</span></td>
+                            <td class="py-3 px-3">
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${payBadge}">${escapeHtml(payStatus)}</span>
+                                <div class="text-[10px] font-bold text-slate-500 mt-0.5">${formatRupiah(totalPaidComp)}</div>
+                            </td>
+                            <td class="py-3 px-3">
+                                ${opBadge}
+                                ${c.sanction_note ? `<div class="text-[10px] text-amber-700 mt-0.5 max-w-[160px] truncate">${escapeHtml(c.sanction_note)}</div>` : ''}
+                            </td>
+                            <td class="py-3 px-3 text-right">
+                                <div class="inline-flex flex-wrap justify-end gap-1">
+                                    <button onclick="openCompanyEditor('${escapeHtml(c.id)}')" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[10px] font-bold">Pengaturan</button>
+                                    <button onclick="setSuperOwnerCompanyStatus('${escapeHtml(c.id)}', '${opStatus === 'frozen' ? 'active' : 'frozen'}')" class="px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[10px] font-bold">${opStatus === 'frozen' ? 'Aktifkan' : 'Bekukan'}</button>
+                                    <button onclick="setSuperOwnerCompanyStatus('${escapeHtml(c.id)}', '${opStatus === 'sanctioned' ? 'active' : 'sanctioned'}')" class="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10px] font-bold">${opStatus === 'sanctioned' ? 'Cabut Sanksi' : 'Sanksi'}</button>
+                                    <button onclick="deleteCompanyBySuperOwner('${escapeHtml(c.id)}')" class="px-2 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-bold">Hapus</button>
+                                </div>
+                            </td>
+                        </tr>
+                    `;
+                }).join('') : '<tr><td colspan="6" class="py-8 text-center text-slate-400">Belum ada data perusahaan terdaftar yang sesuai filter.</td></tr>';
+            }
+
+            // 3. Render Table Karyawan Terdaftar per Perusahaan
+            const selectedCompId = empCompFilter?.value || 'ALL';
+            const empSearch = (document.getElementById('so-emp-search')?.value || '').toLowerCase().trim();
+            const compMap = new Map(companies.map(c => [c.id, c]));
+
+            const filteredEmps = allUsers.filter(u => {
+                if (selectedCompId !== 'ALL' && u.company_id !== selectedCompId) return false;
+                if (!empSearch) return true;
+                return (
+                    (u.name || '').toLowerCase().includes(empSearch) ||
+                    (u.nip || '').toLowerCase().includes(empSearch) ||
+                    (u.division || '').toLowerCase().includes(empSearch) ||
+                    (u.email || '').toLowerCase().includes(empSearch)
+                );
+            });
+
+            const empTbody = document.getElementById('so-company-employees-tbody');
+            if (empTbody) {
+                empTbody.innerHTML = filteredEmps.length ? filteredEmps.map(u => {
+                    const comp = compMap.get(u.company_id);
+                    const compName = comp ? comp.name : 'Perusahaan Tidak Ditemukan';
+                    const compPayments = payments.filter(p => p.company_id === u.company_id);
+                    const compTotalPaid = compPayments.filter(p => p.status === 'Lunas').reduce((s, p) => s + Number(p.amount || 0), 0);
+                    const compPayStatus = comp?.payment_status || 'Menunggu';
+                    const payBadge = compPayStatus === 'Lunas'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : compPayStatus === 'Tertunggak'
+                            ? 'bg-red-100 text-red-800'
+                            : 'bg-amber-100 text-amber-800';
+                    const roleLabel = u.role === 'admin' ? 'Admin HRD' : 'Karyawan';
+                    const isFrozen = u.status === 'frozen';
+
+                    return `
+                        <tr class="hover:bg-slate-50/80">
+                            <td class="py-3 px-3">
+                                <div class="font-extrabold text-slate-900">${escapeHtml(u.name)}</div>
+                                <div class="text-[10px] font-mono text-slate-400">${escapeHtml(u.nip)} • ${escapeHtml(u.email)}</div>
+                            </td>
+                            <td class="py-3 px-3 font-bold text-slate-800">${escapeHtml(compName)}</td>
+                            <td class="py-3 px-3">
+                                <div class="font-semibold text-slate-800">${escapeHtml(u.division || '-')}</div>
+                                <div class="text-[10px] font-bold text-brand-600">${escapeHtml(roleLabel)}</div>
+                            </td>
+                            <td class="py-3 px-3 font-bold text-slate-800">${formatRupiah(compTotalPaid)}</td>
+                            <td class="py-3 px-3">
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${payBadge}">${escapeHtml(compPayStatus)}</span>
+                            </td>
+                            <td class="py-3 px-3">
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isFrozen ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'}">
+                                    ${isFrozen ? 'Tidak Aktif (Beku)' : 'Aktif'}
+                                </span>
+                            </td>
+                            <td class="py-3 px-3 text-right">
+                                <div class="inline-flex gap-1">
+                                    <button onclick="toggleEmployeeStatusBySuperOwner('${escapeHtml(u.id)}')" class="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 text-[10px] font-bold">
+                                        ${isFrozen ? 'Aktifkan' : 'Bekukan'}
+                                    </button>
+                                    <button onclick="deleteEmployeeBySuperOwner('${escapeHtml(u.id)}')" class="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-bold">
+                                        Hapus
+                                    </button>
+                                </div>
+                            </td>
+                        </tr>
+                    `;
+                }).join('') : '<tr><td colspan="7" class="py-8 text-center text-slate-400">Belum ada karyawan terdaftar pada filter yang dipilih.</td></tr>';
+            }
+
+            // 4. Penyimpanan Database Cloud Realtime & Diagram Lingkaran
+            const bytesCompanies = getJsonByteSize(companies);
+            const bytesUsersAndPending = getJsonByteSize(allUsers) + getJsonByteSize(pendings);
+            const bytesLogsAndLeaves = getJsonByteSize(logs) + getJsonByteSize(leaves);
+            const bytesChatsAndNotifs = getJsonByteSize(chats) + getJsonByteSize(notifs);
+            const bytesMediaPhotos = getJsonByteSize(docPhotos) + getJsonByteSize(companies.map(c => ({ l: c.logo_url, s: c.stamp_url }))) + getJsonByteSize(allUsers.map(u => u.photo_url));
+            const bytesPaymentsAndFeedback = getJsonByteSize(payments) + getJsonByteSize(feedbacks);
+
+            const totalCloudUsedBytes = bytesCompanies + bytesUsersAndPending + bytesLogsAndLeaves + bytesChatsAndNotifs + bytesMediaPhotos + bytesPaymentsAndFeedback;
+            const remainingCloudBytes = Math.max(0, CLOUD_STORAGE_QUOTA_BYTES - totalCloudUsedBytes);
+            const usedPercent = Math.min(100, (totalCloudUsedBytes / CLOUD_STORAGE_QUOTA_BYTES) * 100);
+
+            document.getElementById('so-kpi-cloud-used').textContent = formatStorageBytes(totalCloudUsedBytes);
+            document.getElementById('so-kpi-cloud-quota-label').textContent = `${usedPercent.toFixed(3)}% dari 500 MB Kuota Cloud`;
+            const rtBadge = document.getElementById('so-cloud-realtime-badge');
+            if (rtBadge) {
+                rtBadge.textContent = navigator.onLine && supabaseClient
+                    ? `Cloud Realtime Terhubung • ${new Date().toLocaleTimeString('id-ID')}`
+                    : `Mode Offline • ${new Date().toLocaleTimeString('id-ID')}`;
+            }
+
+            const storageCategories = [
+                { label: 'Data Perusahaan & Pengaturan', bytes: bytesCompanies, color: '#dc2626' },
+                { label: 'Data Karyawan & Approval', bytes: bytesUsersAndPending, color: '#0284c7' },
+                { label: 'Log Absensi & Izin/Cuti', bytes: bytesLogsAndLeaves, color: '#10b981' },
+                { label: 'Room Chat Tim & Notifikasi', bytes: bytesChatsAndNotifs, color: '#8b5cf6' },
+                { label: 'Foto Dokumentasi, Profil & Aset', bytes: bytesMediaPhotos, color: '#f59e0b' },
+                { label: 'Pembayaran & Saran Aplikasi', bytes: bytesPaymentsAndFeedback, color: '#0f172a' }
+            ];
+
+            const metricsListEl = document.getElementById('so-cloud-storage-metrics-list');
+            if (metricsListEl) {
+                metricsListEl.innerHTML = storageCategories.map(cat => {
+                    const sharePct = totalCloudUsedBytes > 0 ? ((cat.bytes / totalCloudUsedBytes) * 100).toFixed(1) : '0.0';
+                    return `
+                        <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2">
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${cat.color}"></span>
+                                <span class="font-bold text-slate-700 truncate">${escapeHtml(cat.label)}</span>
+                            </div>
+                            <div class="text-right shrink-0">
+                                <div class="font-extrabold text-slate-900">${formatStorageBytes(cat.bytes)}</div>
+                                <div class="text-[10px] text-slate-500">${sharePct}%</div>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            }
+
+            if (window.Chart) {
+                const compPieCanvas = document.getElementById('soCloudCompositionPieChart');
+                if (compPieCanvas) {
+                    if (soCloudCompositionPieInstance) soCloudCompositionPieInstance.destroy();
+                    const hasAnyBytes = totalCloudUsedBytes > 0;
+                    soCloudCompositionPieInstance = new Chart(compPieCanvas.getContext('2d'), {
+                        type: 'pie',
+                        data: {
+                            labels: hasAnyBytes ? storageCategories.map(c => c.label) : ['Database Cloud Kosong (0 B)'],
+                            datasets: [{
+                                data: hasAnyBytes ? storageCategories.map(c => c.bytes) : [1],
+                                backgroundColor: hasAnyBytes ? storageCategories.map(c => c.color) : ['#cbd5e1'],
+                                borderWidth: 2,
+                                borderColor: '#ffffff'
+                            }]
+                        },
+                        options: {
+                            responsive: true,
+                            maintainAspectRatio: false,
+                            animation: { duration: 250 },
+                            plugins: {
+                                legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } }
+                            }
+                        }
+                    });
+                }
+
+                const quotaPieCanvas = document.getElementById('soCloudQuotaPieChart');
+                if (quotaPieCanvas) {
+                    if (soCloudQuotaPieInstance) soCloudQuotaPieInstance.destroy();
+                    soCloudQuotaPieInstance = new Chart(quotaPieCanvas.getContext('2d'), {
+                        type: 'pie',
+                        data: {
+                            labels: [
+                                `Terpakai (${formatStorageBytes(totalCloudUsedBytes)})`,
+                                `Tersedia (${formatStorageBytes(remainingCloudBytes)})`
+                            ],
+                            datasets: [{
+                                data: [Math.max(totalCloudUsedBytes, 1), remainingCloudBytes],
+                                backgroundColor: ['#4f46e5', '#e2e8f0'],
+                                borderWidth: 2,
+                                borderColor: '#ffffff'
+                            }]
+                        },
+                        options: {
+                            responsive: true,
+                            maintainAspectRatio: false,
+                            animation: { duration: 250 },
+                            plugins: {
+                                legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } }
+                            }
+                        }
+                    });
+                }
+            }
+
+            // 5. Analisa Profesional Tambahan & Riwayat Pembayaran
+            const profAnalysisEl = document.getElementById('so-professional-analysis-cards');
+            if (profAnalysisEl) {
+                const attendanceLogsOnly = logs.filter(l => l.clock_in || l.clock_out);
+                const lateLogsCount = attendanceLogsOnly.filter(l => Number(l.late_minutes || 0) > 0).length;
+                const onTimeRate = attendanceLogsOnly.length
+                    ? Math.round(((attendanceLogsOnly.length - lateLogsCount) / attendanceLogsOnly.length) * 100)
+                    : 100;
+                const frozenUsersCount = allUsers.filter(u => u.status === 'frozen').length;
+                const pendingLeavesCount = leaves.filter(lv => lv.status === 'pending').length;
+
+                profAnalysisEl.innerHTML = `
+                    <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
+                        <div class="font-extrabold text-slate-900">1. Tingkat Ketepatan Waktu Lintas Perusahaan</div>
+                        <p class="text-slate-600 mt-1">Dari <strong>${attendanceLogsOnly.length}</strong> catatan absensi masuk, tingkat ketepatan waktu karyawan mencapai <strong>${onTimeRate}%</strong> (${lateLogsCount} keterlambatan tercatat).</p>
                     </div>
-                    <p class="text-slate-600 leading-relaxed">${escapeHtml(item.message)}</p>
-                    <div class="text-[10px] text-slate-400">Oleh: ${escapeHtml(item.sender_name)}</div>
-                </div>
-            `).join('');
+                    <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
+                        <div class="font-extrabold text-slate-900">2. Kepatuhan SDM & Antrean Administrasi</div>
+                        <p class="text-slate-600 mt-1">Terdapat <strong>${frozenUsersCount}</strong> akun karyawan dibekukan, <strong>${pendings.length}</strong> pendaftaran karyawan menunggu approval HRD, dan <strong>${pendingLeavesCount}</strong> pengajuan izin/cuti aktif.</p>
+                    </div>
+                    <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
+                        <div class="font-extrabold text-slate-900">3. Kapasitas & Efisiensi Cloud Database</div>
+                        <p class="text-slate-600 mt-1">Total pemakaian cloud saat ini <strong>${formatStorageBytes(totalCloudUsedBytes)}</strong> (${usedPercent.toFixed(3)}% dari kuota 500 MB), dengan sisa ruang siap pakai sebesar <strong>${formatStorageBytes(remainingCloudBytes)}</strong>.</p>
+                    </div>
+                `;
+            }
+
+            const pendingRevenue = payments.filter(p => p.status !== 'Lunas').reduce((acc, p) => acc + Number(p.amount || 0), 0);
+            const payAnalysis = document.getElementById('so-payment-analysis');
+            if (payAnalysis) {
+                payAnalysis.innerHTML = `Analisa Pembayaran ke Aplikasi: <strong>${paidPayments.length}</strong> transaksi Lunas senilai <strong>${formatRupiah(totalPaidRevenue)}</strong>, dan <strong>${payments.length - paidPayments.length}</strong> transaksi Menunggu/Tertunggak senilai <strong>${formatRupiah(pendingRevenue)}</strong>.`;
+            }
+
+            const payTbody = document.getElementById('so-payments-tbody');
+            if (payTbody) {
+                payTbody.innerHTML = payments.length ? payments.map(p => {
+                    const badge = p.status === 'Lunas'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : p.status === 'Tertunggak'
+                            ? 'bg-red-100 text-red-800'
+                            : 'bg-amber-100 text-amber-800';
+                    return `
+                        <tr>
+                            <td class="py-2 px-2 text-slate-500">${escapeHtml(p.date)}</td>
+                            <td class="py-2 px-2">
+                                <div class="font-bold text-slate-900">${escapeHtml(p.company_name)}</div>
+                                <div class="text-[10px] text-slate-400">${escapeHtml(p.plan)}</div>
+                            </td>
+                            <td class="py-2 px-2 font-extrabold text-slate-800">${formatRupiah(p.amount)}</td>
+                            <td class="py-2 px-2"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${badge}">${escapeHtml(p.status)}</span></td>
+                            <td class="py-2 px-2 text-right">
+                                <button onclick="toggleSuperOwnerPaymentStatus('${escapeHtml(p.id)}')" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[10px] font-bold text-slate-700">Ubah Status</button>
+                            </td>
+                        </tr>
+                    `;
+                }).join('') : '<tr><td colspan="5" class="py-6 text-center text-slate-400">Belum ada transaksi pembayaran ke aplikasi tercatat.</td></tr>';
+            }
         }
 
         // ==========================================
-        // 17. LIVE CLOCK & CONNECTION MONITOR
+        // 14. LIVE CLOCK & BOOTSTRAP
         // ==========================================
-        function startLiveClock() {
-            const tick = () => {
-                const now = new Date();
-                const clockEl = document.getElementById('live-clock');
-                const dateEl = document.getElementById('live-date');
-                if (clockEl) clockEl.textContent = now.toTimeString().slice(0, 8);
-                if (dateEl) dateEl.textContent = now.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-                updateClockOutAvailability();
-            };
-            tick();
-            setInterval(tick, 1000);
+        function updateLiveClock() {
+            const now = new Date();
+            const clockEl = document.getElementById('live-clock');
+            const dateEl = document.getElementById('live-date');
+            if (clockEl) clockEl.textContent = now.toTimeString().slice(0, 8);
+            if (dateEl) dateEl.textContent = now.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+            updateClockOutAvailability();
         }
 
         function checkConnectionIndicator() {
             const dot = document.getElementById('auth-sync-dot');
             const label = document.getElementById('auth-sync-label');
-            const isOnline = navigator.onLine;
-            const hasCloud = Boolean(supabaseClient);
-
-            if (isOnline && hasCloud) {
+            if (!dot || !label) return;
+            if (supabaseClient && navigator.onLine) {
                 dot.className = 'w-2 h-2 rounded-full bg-emerald-500';
-                label.textContent = 'Terhubung ke database & penyimpanan awan (sinkron otomatis aktif)';
-            } else if (isOnline) {
-                dot.className = 'w-2 h-2 rounded-full bg-amber-500';
-                label.textContent = 'Jaringan aktif • Menyiapkan koneksi database awan';
+                label.textContent = 'Terhubung ke Supabase Cloud & Penyimpanan Awan';
             } else {
-                dot.className = 'w-2 h-2 rounded-full bg-red-500';
-                label.textContent = 'Koneksi internet terputus • Menunggu jaringan untuk sinkronisasi';
+                dot.className = 'w-2 h-2 rounded-full bg-amber-500';
+                label.textContent = 'Menunggu koneksi internet untuk sinkronisasi database';
             }
         }
 
-        // ==========================================
-        // 18. BOOTSTRAP APPLICATION
-        // ==========================================
-        window.addEventListener('DOMContentLoaded', async () => {
+        (async function initApp() {
+            lucide.createIcons();
             applyExternalLogoReferences();
             await runProductionLaunchPurgeOnce();
-            startLiveClock();
+            updateLiveClock();
+            setInterval(updateLiveClock, 1000);
             checkConnectionIndicator();
+            startAutomaticSyncEverywhere();
+
             await syncFromSupabase(false);
-            ensurePermanentOwnerInLocalStore();
             await handleEmailConfirmationCallback();
 
-            const session = getStore(STORAGE_KEYS.SESSION, null);
-            if (session && session.userId) {
+            const savedSession = getStore(STORAGE_KEYS.SESSION, null);
+            if (savedSession && savedSession.userId) {
                 const users = getStore(STORAGE_KEYS.USERS);
                 const companies = getStore(STORAGE_KEYS.COMPANIES);
-                const u = users.find(item => item.id === session.userId);
-                if (u) {
-                    if (isSuperOwnerUser(u)) {
-                        const c = session.companyId ? (companies.find(item => item.id === session.companyId) || OWNER_STANDALONE_WORKSPACE) : OWNER_STANDALONE_WORKSPACE;
-                        loginSession(u, c);
-                    } else {
-                        const c = companies.find(item => item.id === u.company_id);
-                        if (c) {
-                            loginSession(u, c);
-                        }
-                    }
+                const u = users.find(x => x.id === savedSession.userId);
+                if (u && isSuperOwnerUser(u)) {
+                    currentUser = createPermanentOwnerRecord(u);
+                    currentCompany = OWNER_STANDALONE_WORKSPACE;
+                    showDashboardAfterLogin();
+                    return;
+                }
+                const c = companies.find(x => x.id === savedSession.companyId);
+                if (u && c) {
+                    currentUser = u;
+                    currentCompany = c;
+                    checkAutoFreeze25Days();
+                    showDashboardAfterLogin();
                 }
             }
-
-            startAutomaticSyncEverywhere();
-            lucide.createIcons();
-        });
+        })();
     </script>
 </body>
 </html>
